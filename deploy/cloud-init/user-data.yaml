@@ -1,0 +1,59 @@
+#cloud-init
+# Turns a stock cloud image (Debian 12 / Ubuntu 22.04+) into a NanoStrike
+# appliance on first boot: installs Docker, drops the project, and starts the
+# stack via systemd. Use with any cloud that accepts user-data (AWS, GCP,
+# Azure, Proxmox, libvirt, multipass), or feed it to Packer (see nanostrike.pkr.hcl).
+#
+# Replace the git URL / archive step with however you deliver the project to the
+# host (git clone, baked tarball, or the offline bundle from build-appliance.sh).
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+
+write_files:
+  - path: /etc/systemd/system/nanostrike.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=NanoStrike red-team meta-harness control plane
+      Requires=docker.service
+      After=docker.service network-online.target
+      Wants=network-online.target
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/nanostrike
+      EnvironmentFile=-/opt/nanostrike/appliance.env
+      ExecStart=/usr/bin/docker compose up
+      ExecStop=/usr/bin/docker compose down
+      Restart=on-failure
+      RestartSec=5
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /opt/nanostrike/appliance.env
+    permissions: "0600"
+    content: |
+      # Pin a strong bearer token here, or leave blank to auto-generate on boot.
+      # NANOSTRIKE_API_TOKEN=
+      NANOSTRIKE_REQUIRE_AUTH=1
+      # NANOSTRIKE_DOMAIN=nanostrike.internal.example.com   # for the optional TLS (caddy) profile
+      # NANOGPT_API_KEY=                     # or set it later in the Settings UI
+
+runcmd:
+  # Install Docker Engine + compose plugin from the official convenience script.
+  - [ sh, -c, "curl -fsSL https://get.docker.com | sh" ]
+  # Deliver the project. Choose ONE of these in your build:
+  #   git clone <your-fork> /opt/nanostrike
+  #   tar xzf /opt/nanostrike-bundle.tgz -C /opt/nanostrike   (offline bundle)
+  - [ sh, -c, "test -f /opt/nanostrike/docker-compose.yml || echo 'PLACEHOLDER: deliver project to /opt/nanostrike'" ]
+  # Build/load images and enable the service.
+  - [ sh, -c, "cd /opt/nanostrike && (docker compose build arsenal server || true)" ]
+  - [ systemctl, daemon-reload ]
+  - [ systemctl, enable, --now, nanostrike ]
+
+final_message: "NanoStrike appliance ready. Token is in /opt/nanostrike/config/security.json (or journalctl -u nanostrike)."

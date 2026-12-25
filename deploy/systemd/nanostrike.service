@@ -1,0 +1,29 @@
+# systemd unit for the NanoStrike appliance.
+# Installed to /etc/systemd/system/nanostrike.service by the appliance image
+# (see deploy/cloud-init/user-data.yaml and deploy/packer/nanostrike.pkr.hcl).
+#
+#   systemctl enable --now nanostrike
+#
+# It brings the Docker Compose stack up on boot and tears it down on stop. The
+# arsenal image must already be built/loaded (the appliance build does this).
+
+[Unit]
+Description=NanoStrike red-team meta-harness control plane
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/nanostrike
+# Supply secrets via this env file (chmod 600). Optional — the server will
+# otherwise generate an auth token into config/security.json on first boot.
+EnvironmentFile=-/opt/nanostrike/appliance.env
+ExecStartPre=/usr/bin/docker compose pull --ignore-pull-failures
+ExecStart=/usr/bin/docker compose up
+ExecStop=/usr/bin/docker compose down
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

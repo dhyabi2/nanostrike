@@ -1,0 +1,437 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Definitions_NanoStrike" targetNamespace="http://nanostrike/harness">
+  <bpmn:collaboration id="Collab_1">
+    <bpmn:participant id="Participant_1" name="NanoStrike Engine Harness" processRef="Process_1" />
+  </bpmn:collaboration>
+  <bpmn:process id="Process_1" isExecutable="false">
+    <bpmn:laneSet id="LaneSet_1">
+      <bpmn:lane id="Lane_0" name="Interfaces &amp; Entry">
+        <bpmn:flowNodeRef>Entry</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>EmitUi</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_1" name="Mission Control">
+        <bpmn:flowNodeRef>CreateMission</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>BuildTarget</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ContextPack</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Dispatch</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>UpdateRisk</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwBurn</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>BurnOp</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwDone</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_2" name="LLM Gateway">
+        <bpmn:flowNodeRef>LlmCall</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwLlmOk</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>LlmFallback</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ParseJson</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_3" name="Recon &amp; Source">
+        <bpmn:flowNodeRef>GwSource</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Whitebox</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Blackbox</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>AttackGraph</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_4" name="Arsenal &amp; Gates">
+        <bpmn:flowNodeRef>SelectTool</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwScope</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwTier</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ScopeDeny</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>WaitApproval</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwApproved</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ExecTool</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Sanitize</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_5" name="Evidence &amp; Disclosure">
+        <bpmn:flowNodeRef>StoreEvidence</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GwProven</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Adjudicate</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Disclosure</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>DraftReport</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="Entry" name="Parse Request"><bpmn:outgoing>Flow_0</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:task id="CreateMission" name="Create Mission"><bpmn:incoming>Flow_0</bpmn:incoming><bpmn:outgoing>Flow_1</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="BuildTarget" name="Build Target"><bpmn:incoming>Flow_1</bpmn:incoming><bpmn:outgoing>Flow_2</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwSource" name="Source staged?"><bpmn:incoming>Flow_2</bpmn:incoming><bpmn:outgoing>Flow_3</bpmn:outgoing><bpmn:outgoing>Flow_4</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="Whitebox" name="White-Box Ingest"><bpmn:incoming>Flow_3</bpmn:incoming><bpmn:outgoing>Flow_5</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="Blackbox" name="Black-Box Recon"><bpmn:incoming>Flow_4</bpmn:incoming><bpmn:outgoing>Flow_6</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="AttackGraph" name="Attack Graph"><bpmn:incoming>Flow_5</bpmn:incoming><bpmn:incoming>Flow_6</bpmn:incoming><bpmn:outgoing>Flow_7</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="ContextPack" name="Context Pack"><bpmn:incoming>Flow_7</bpmn:incoming><bpmn:incoming>Flow_38</bpmn:incoming><bpmn:outgoing>Flow_8</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="Dispatch" name="Dispatch Tick"><bpmn:incoming>Flow_8</bpmn:incoming><bpmn:outgoing>Flow_9</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="LlmCall" name="safeLLMCall()"><bpmn:incoming>Flow_9</bpmn:incoming><bpmn:outgoing>Flow_10</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwLlmOk" name="Planner valid?"><bpmn:incoming>Flow_10</bpmn:incoming><bpmn:outgoing>Flow_11</bpmn:outgoing><bpmn:outgoing>Flow_12</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="LlmFallback" name="LLM Fallback"><bpmn:incoming>Flow_12</bpmn:incoming><bpmn:outgoing>Flow_13</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="ParseJson" name="3-Tier Parse"><bpmn:incoming>Flow_11</bpmn:incoming><bpmn:incoming>Flow_13</bpmn:incoming><bpmn:outgoing>Flow_14</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="SelectTool" name="Select Tool"><bpmn:incoming>Flow_14</bpmn:incoming><bpmn:outgoing>Flow_15</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwScope" name="In scope?"><bpmn:incoming>Flow_15</bpmn:incoming><bpmn:outgoing>Flow_16</bpmn:outgoing><bpmn:outgoing>Flow_17</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:exclusiveGateway id="GwTier" name="Tier-3?"><bpmn:incoming>Flow_16</bpmn:incoming><bpmn:outgoing>Flow_19</bpmn:outgoing><bpmn:outgoing>Flow_20</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="ScopeDeny" name="SCOPE DENIED"><bpmn:incoming>Flow_17</bpmn:incoming><bpmn:outgoing>Flow_18</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="WaitApproval" name="Approval Gate"><bpmn:incoming>Flow_19</bpmn:incoming><bpmn:incoming>Flow_22</bpmn:incoming><bpmn:outgoing>Flow_21</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwApproved" name="Approved?"><bpmn:incoming>Flow_21</bpmn:incoming><bpmn:outgoing>Flow_22</bpmn:outgoing><bpmn:outgoing>Flow_23</bpmn:outgoing><bpmn:outgoing>Flow_24</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="ExecTool" name="Execute Adapter"><bpmn:incoming>Flow_20</bpmn:incoming><bpmn:incoming>Flow_23</bpmn:incoming><bpmn:outgoing>Flow_25</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="Sanitize" name="Sanitize Output"><bpmn:incoming>Flow_25</bpmn:incoming><bpmn:outgoing>Flow_26</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="StoreEvidence" name="Store Evidence"><bpmn:incoming>Flow_26</bpmn:incoming><bpmn:outgoing>Flow_27</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwProven" name="Tool-proven?"><bpmn:incoming>Flow_27</bpmn:incoming><bpmn:outgoing>Flow_28</bpmn:outgoing><bpmn:outgoing>Flow_29</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="Adjudicate" name="Adjudicate"><bpmn:incoming>Flow_28</bpmn:incoming><bpmn:outgoing>Flow_30</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="Disclosure" name="Disclosure + CVSS"><bpmn:incoming>Flow_30</bpmn:incoming><bpmn:outgoing>Flow_31</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="DraftReport" name="Draft Advisory"><bpmn:incoming>Flow_31</bpmn:incoming><bpmn:outgoing>Flow_32</bpmn:outgoing></bpmn:task>
+    <bpmn:task id="UpdateRisk" name="Update Risk"><bpmn:incoming>Flow_18</bpmn:incoming><bpmn:incoming>Flow_24</bpmn:incoming><bpmn:incoming>Flow_29</bpmn:incoming><bpmn:incoming>Flow_32</bpmn:incoming><bpmn:outgoing>Flow_33</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwBurn" name="Risk &gt; ceiling?"><bpmn:incoming>Flow_33</bpmn:incoming><bpmn:outgoing>Flow_34</bpmn:outgoing><bpmn:outgoing>Flow_35</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="BurnOp" name="Burn Operator"><bpmn:incoming>Flow_34</bpmn:incoming><bpmn:outgoing>Flow_36</bpmn:outgoing></bpmn:task>
+    <bpmn:exclusiveGateway id="GwDone" name="Objectives met?"><bpmn:incoming>Flow_35</bpmn:incoming><bpmn:incoming>Flow_36</bpmn:incoming><bpmn:outgoing>Flow_37</bpmn:outgoing><bpmn:outgoing>Flow_38</bpmn:outgoing></bpmn:exclusiveGateway>
+    <bpmn:task id="EmitUi" name="Emit Report"><bpmn:incoming>Flow_37</bpmn:incoming><bpmn:outgoing>Flow_39</bpmn:outgoing></bpmn:task>
+    <bpmn:endEvent id="End" name="Complete"><bpmn:incoming>Flow_39</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="Flow_0" sourceRef="Entry" targetRef="CreateMission" />
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="CreateMission" targetRef="BuildTarget" />
+    <bpmn:sequenceFlow id="Flow_2" sourceRef="BuildTarget" targetRef="GwSource" />
+    <bpmn:sequenceFlow id="Flow_3" name="source staged" sourceRef="GwSource" targetRef="Whitebox" />
+    <bpmn:sequenceFlow id="Flow_4" name="no source" sourceRef="GwSource" targetRef="Blackbox" />
+    <bpmn:sequenceFlow id="Flow_5" sourceRef="Whitebox" targetRef="AttackGraph" />
+    <bpmn:sequenceFlow id="Flow_6" sourceRef="Blackbox" targetRef="AttackGraph" />
+    <bpmn:sequenceFlow id="Flow_7" sourceRef="AttackGraph" targetRef="ContextPack" />
+    <bpmn:sequenceFlow id="Flow_8" sourceRef="ContextPack" targetRef="Dispatch" />
+    <bpmn:sequenceFlow id="Flow_9" sourceRef="Dispatch" targetRef="LlmCall" />
+    <bpmn:sequenceFlow id="Flow_10" sourceRef="LlmCall" targetRef="GwLlmOk" />
+    <bpmn:sequenceFlow id="Flow_11" name="valid &gt;=10 chars" sourceRef="GwLlmOk" targetRef="ParseJson" />
+    <bpmn:sequenceFlow id="Flow_12" name="degraded / no key" sourceRef="GwLlmOk" targetRef="LlmFallback" />
+    <bpmn:sequenceFlow id="Flow_13" sourceRef="LlmFallback" targetRef="ParseJson" />
+    <bpmn:sequenceFlow id="Flow_14" sourceRef="ParseJson" targetRef="SelectTool" />
+    <bpmn:sequenceFlow id="Flow_15" sourceRef="SelectTool" targetRef="GwScope" />
+    <bpmn:sequenceFlow id="Flow_16" name="in scope" sourceRef="GwScope" targetRef="GwTier" />
+    <bpmn:sequenceFlow id="Flow_17" name="out of scope" sourceRef="GwScope" targetRef="ScopeDeny" />
+    <bpmn:sequenceFlow id="Flow_18" sourceRef="ScopeDeny" targetRef="UpdateRisk" />
+    <bpmn:sequenceFlow id="Flow_19" name="Tier-3 + supervised" sourceRef="GwTier" targetRef="WaitApproval" />
+    <bpmn:sequenceFlow id="Flow_20" name="allowed / auto-approved" sourceRef="GwTier" targetRef="ExecTool" />
+    <bpmn:sequenceFlow id="Flow_21" sourceRef="WaitApproval" targetRef="GwApproved" />
+    <bpmn:sequenceFlow id="Flow_22" name="still pending" sourceRef="GwApproved" targetRef="WaitApproval" />
+    <bpmn:sequenceFlow id="Flow_23" name="approved" sourceRef="GwApproved" targetRef="ExecTool" />
+    <bpmn:sequenceFlow id="Flow_24" name="denied" sourceRef="GwApproved" targetRef="UpdateRisk" />
+    <bpmn:sequenceFlow id="Flow_25" name="executed / dry / covered" sourceRef="ExecTool" targetRef="Sanitize" />
+    <bpmn:sequenceFlow id="Flow_26" sourceRef="Sanitize" targetRef="StoreEvidence" />
+    <bpmn:sequenceFlow id="Flow_27" sourceRef="StoreEvidence" targetRef="GwProven" />
+    <bpmn:sequenceFlow id="Flow_28" name="tool-proven" sourceRef="GwProven" targetRef="Adjudicate" />
+    <bpmn:sequenceFlow id="Flow_29" name="no finding" sourceRef="GwProven" targetRef="UpdateRisk" />
+    <bpmn:sequenceFlow id="Flow_30" sourceRef="Adjudicate" targetRef="Disclosure" />
+    <bpmn:sequenceFlow id="Flow_31" sourceRef="Disclosure" targetRef="DraftReport" />
+    <bpmn:sequenceFlow id="Flow_32" sourceRef="DraftReport" targetRef="UpdateRisk" />
+    <bpmn:sequenceFlow id="Flow_33" sourceRef="UpdateRisk" targetRef="GwBurn" />
+    <bpmn:sequenceFlow id="Flow_34" name="risk &gt; ceiling" sourceRef="GwBurn" targetRef="BurnOp" />
+    <bpmn:sequenceFlow id="Flow_35" name="within ceiling" sourceRef="GwBurn" targetRef="GwDone" />
+    <bpmn:sequenceFlow id="Flow_36" sourceRef="BurnOp" targetRef="GwDone" />
+    <bpmn:sequenceFlow id="Flow_37" name="converged / all burned / cap" sourceRef="GwDone" targetRef="EmitUi" />
+    <bpmn:sequenceFlow id="Flow_38" name="continue  (tick loop)" sourceRef="GwDone" targetRef="ContextPack" />
+    <bpmn:sequenceFlow id="Flow_39" sourceRef="EmitUi" targetRef="End" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Collab_1">
+      <bpmndi:BPMNShape id="Participant_1_di" bpmnElement="Participant_1" isHorizontal="true">
+        <dc:Bounds x="40" y="90" width="4880" height="780" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Lane_0_di" bpmnElement="Lane_0" isHorizontal="true">
+        <dc:Bounds x="70" y="90" width="4850" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Lane_1_di" bpmnElement="Lane_1" isHorizontal="true">
+        <dc:Bounds x="70" y="220" width="4850" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Lane_2_di" bpmnElement="Lane_2" isHorizontal="true">
+        <dc:Bounds x="70" y="350" width="4850" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Lane_3_di" bpmnElement="Lane_3" isHorizontal="true">
+        <dc:Bounds x="70" y="480" width="4850" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Lane_4_di" bpmnElement="Lane_4" isHorizontal="true">
+        <dc:Bounds x="70" y="610" width="4850" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Lane_5_di" bpmnElement="Lane_5" isHorizontal="true">
+        <dc:Bounds x="70" y="740" width="4850" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Entry_di" bpmnElement="Entry">
+        <dc:Bounds x="132" y="137" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="110" y="175" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CreateMission_di" bpmnElement="CreateMission">
+        <dc:Bounds x="245" y="250" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BuildTarget_di" bpmnElement="BuildTarget">
+        <dc:Bounds x="395" y="250" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwSource_di" bpmnElement="GwSource">
+        <dc:Bounds x="575" y="520" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="560" y="572" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Whitebox_di" bpmnElement="Whitebox">
+        <dc:Bounds x="695" y="510" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Blackbox_di" bpmnElement="Blackbox">
+        <dc:Bounds x="845" y="510" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AttackGraph_di" bpmnElement="AttackGraph">
+        <dc:Bounds x="995" y="510" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ContextPack_di" bpmnElement="ContextPack">
+        <dc:Bounds x="1145" y="250" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Dispatch_di" bpmnElement="Dispatch">
+        <dc:Bounds x="1295" y="250" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LlmCall_di" bpmnElement="LlmCall">
+        <dc:Bounds x="1445" y="380" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwLlmOk_di" bpmnElement="GwLlmOk">
+        <dc:Bounds x="1625" y="390" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1610" y="442" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LlmFallback_di" bpmnElement="LlmFallback">
+        <dc:Bounds x="1745" y="380" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ParseJson_di" bpmnElement="ParseJson">
+        <dc:Bounds x="1895" y="380" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SelectTool_di" bpmnElement="SelectTool">
+        <dc:Bounds x="2045" y="640" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwScope_di" bpmnElement="GwScope">
+        <dc:Bounds x="2225" y="650" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2210" y="702" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwTier_di" bpmnElement="GwTier">
+        <dc:Bounds x="2375" y="650" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2360" y="702" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ScopeDeny_di" bpmnElement="ScopeDeny">
+        <dc:Bounds x="2495" y="640" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="WaitApproval_di" bpmnElement="WaitApproval">
+        <dc:Bounds x="2645" y="640" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwApproved_di" bpmnElement="GwApproved">
+        <dc:Bounds x="2825" y="650" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2810" y="702" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ExecTool_di" bpmnElement="ExecTool">
+        <dc:Bounds x="2945" y="640" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Sanitize_di" bpmnElement="Sanitize">
+        <dc:Bounds x="3095" y="640" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="StoreEvidence_di" bpmnElement="StoreEvidence">
+        <dc:Bounds x="3245" y="770" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwProven_di" bpmnElement="GwProven">
+        <dc:Bounds x="3425" y="780" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="3410" y="832" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Adjudicate_di" bpmnElement="Adjudicate">
+        <dc:Bounds x="3545" y="770" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Disclosure_di" bpmnElement="Disclosure">
+        <dc:Bounds x="3695" y="770" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DraftReport_di" bpmnElement="DraftReport">
+        <dc:Bounds x="3845" y="770" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UpdateRisk_di" bpmnElement="UpdateRisk">
+        <dc:Bounds x="3995" y="250" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwBurn_di" bpmnElement="GwBurn">
+        <dc:Bounds x="4175" y="260" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4160" y="312" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BurnOp_di" bpmnElement="BurnOp">
+        <dc:Bounds x="4295" y="250" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="GwDone_di" bpmnElement="GwDone">
+        <dc:Bounds x="4475" y="260" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4460" y="312" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EmitUi_di" bpmnElement="EmitUi">
+        <dc:Bounds x="4595" y="120" width="110" height="70" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_di" bpmnElement="End">
+        <dc:Bounds x="4782" y="137" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4760" y="175" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_0_di" bpmnElement="Flow_0">
+        <di:waypoint x="168" y="155" />
+        <di:waypoint x="245" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_1_di" bpmnElement="Flow_1">
+        <di:waypoint x="355" y="285" />
+        <di:waypoint x="395" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_2_di" bpmnElement="Flow_2">
+        <di:waypoint x="505" y="285" />
+        <di:waypoint x="575" y="545" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_3_di" bpmnElement="Flow_3">
+        <di:waypoint x="625" y="545" />
+        <di:waypoint x="695" y="545" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_4_di" bpmnElement="Flow_4">
+        <di:waypoint x="625" y="545" />
+        <di:waypoint x="845" y="545" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_5_di" bpmnElement="Flow_5">
+        <di:waypoint x="805" y="545" />
+        <di:waypoint x="995" y="545" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_6_di" bpmnElement="Flow_6">
+        <di:waypoint x="955" y="545" />
+        <di:waypoint x="995" y="545" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_7_di" bpmnElement="Flow_7">
+        <di:waypoint x="1105" y="545" />
+        <di:waypoint x="1145" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_8_di" bpmnElement="Flow_8">
+        <di:waypoint x="1255" y="285" />
+        <di:waypoint x="1295" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_9_di" bpmnElement="Flow_9">
+        <di:waypoint x="1405" y="285" />
+        <di:waypoint x="1445" y="415" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_10_di" bpmnElement="Flow_10">
+        <di:waypoint x="1555" y="415" />
+        <di:waypoint x="1625" y="415" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_11_di" bpmnElement="Flow_11">
+        <di:waypoint x="1675" y="415" />
+        <di:waypoint x="1895" y="415" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_12_di" bpmnElement="Flow_12">
+        <di:waypoint x="1675" y="415" />
+        <di:waypoint x="1745" y="415" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_13_di" bpmnElement="Flow_13">
+        <di:waypoint x="1855" y="415" />
+        <di:waypoint x="1895" y="415" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_14_di" bpmnElement="Flow_14">
+        <di:waypoint x="2005" y="415" />
+        <di:waypoint x="2045" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_15_di" bpmnElement="Flow_15">
+        <di:waypoint x="2155" y="675" />
+        <di:waypoint x="2225" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_16_di" bpmnElement="Flow_16">
+        <di:waypoint x="2275" y="675" />
+        <di:waypoint x="2375" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_17_di" bpmnElement="Flow_17">
+        <di:waypoint x="2275" y="675" />
+        <di:waypoint x="2495" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_18_di" bpmnElement="Flow_18">
+        <di:waypoint x="2605" y="675" />
+        <di:waypoint x="3995" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_19_di" bpmnElement="Flow_19">
+        <di:waypoint x="2425" y="675" />
+        <di:waypoint x="2645" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_20_di" bpmnElement="Flow_20">
+        <di:waypoint x="2425" y="675" />
+        <di:waypoint x="2945" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_21_di" bpmnElement="Flow_21">
+        <di:waypoint x="2755" y="675" />
+        <di:waypoint x="2825" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_22_di" bpmnElement="Flow_22">
+        <di:waypoint x="2825" y="675" />
+        <di:waypoint x="2755" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_23_di" bpmnElement="Flow_23">
+        <di:waypoint x="2875" y="675" />
+        <di:waypoint x="2945" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_24_di" bpmnElement="Flow_24">
+        <di:waypoint x="2875" y="675" />
+        <di:waypoint x="3995" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_25_di" bpmnElement="Flow_25">
+        <di:waypoint x="3055" y="675" />
+        <di:waypoint x="3095" y="675" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_26_di" bpmnElement="Flow_26">
+        <di:waypoint x="3205" y="675" />
+        <di:waypoint x="3245" y="805" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_27_di" bpmnElement="Flow_27">
+        <di:waypoint x="3355" y="805" />
+        <di:waypoint x="3425" y="805" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_28_di" bpmnElement="Flow_28">
+        <di:waypoint x="3475" y="805" />
+        <di:waypoint x="3545" y="805" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_29_di" bpmnElement="Flow_29">
+        <di:waypoint x="3475" y="805" />
+        <di:waypoint x="3995" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_30_di" bpmnElement="Flow_30">
+        <di:waypoint x="3655" y="805" />
+        <di:waypoint x="3695" y="805" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_31_di" bpmnElement="Flow_31">
+        <di:waypoint x="3805" y="805" />
+        <di:waypoint x="3845" y="805" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_32_di" bpmnElement="Flow_32">
+        <di:waypoint x="3955" y="805" />
+        <di:waypoint x="3995" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_33_di" bpmnElement="Flow_33">
+        <di:waypoint x="4105" y="285" />
+        <di:waypoint x="4175" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_34_di" bpmnElement="Flow_34">
+        <di:waypoint x="4225" y="285" />
+        <di:waypoint x="4295" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_35_di" bpmnElement="Flow_35">
+        <di:waypoint x="4225" y="285" />
+        <di:waypoint x="4475" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_36_di" bpmnElement="Flow_36">
+        <di:waypoint x="4405" y="285" />
+        <di:waypoint x="4475" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_37_di" bpmnElement="Flow_37">
+        <di:waypoint x="4525" y="285" />
+        <di:waypoint x="4595" y="155" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_38_di" bpmnElement="Flow_38">
+        <di:waypoint x="4475" y="285" />
+        <di:waypoint x="1255" y="285" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_39_di" bpmnElement="Flow_39">
+        <di:waypoint x="4705" y="155" />
+        <di:waypoint x="4782" y="155" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

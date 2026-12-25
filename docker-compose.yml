@@ -1,0 +1,71 @@
+# NanoStrike full-stack deployment.
+#
+#   docker compose build arsenal      # build the offensive toolset image once
+#   docker compose up server          # run the web control plane on :3333
+#
+# The server launches ephemeral containers from the arsenal image through the
+# mounted docker socket, applying NET_RAW/NET_ADMIN caps + resource ceilings.
+# Set NANOSTRIKE_ARSENAL_PRIVILEGED=1 in the server environment for full host caps.
+
+services:
+  arsenal:
+    build:
+      context: ./tools
+      args:
+        PROFILE: default        # set to "full" for the complete Kali metapackage arsenal
+    image: nanostrike/arsenal:latest
+    entrypoint: ["true"]        # build-only; the server spawns containers from this image
+    profiles: ["build"]
+
+  server:
+    build:
+      context: .
+    image: nanostrike/server:latest
+    ports:
+      - "3333:3333"
+    environment:
+      - NANOSTRIKE_PORT=3333
+      - NANOSTRIKE_ARSENAL_IMAGE=nanostrike/arsenal:latest
+      # --- networking / exposure --------------------------------------------
+      - NANOSTRIKE_BIND=0.0.0.0                 # inside the container; publish via ports above
+      # --- authentication (enterprise) -------------------------------------
+      # Auth turns ON automatically because the bind is non-loopback. Supply a
+      # token to pin it; otherwise one is generated and written to
+      # config/security.json (printed to the container logs on first boot).
+      # - NANOSTRIKE_API_TOKEN=<64-hex>
+      # - NANOSTRIKE_REQUIRE_AUTH=1             # force auth even on loopback
+      # - NANOSTRIKE_CORS_ORIGINS=https://nanostrike.example.com
+      - NANOSTRIKE_AUDIT_DIR=/app/audit
+      # --- LLM key ----------------------------------------------------------
+      # - NANOGPT_API_KEY=sk-nano-...        # or mount config/llm.json below,
+      #                                        or set it in the Settings UI
+      # --- arsenal ----------------------------------------------------------
+      # - NANOSTRIKE_ARSENAL_PRIVILEGED=1       # full host capabilities (opt-in)
+      # - NANOSTRIKE_EGRESS_PROXY=http://proxy:8080
+    volumes:
+      - ./config:/app/config                # config/llm.json + security.json (writable: Settings UI persists here)
+      - ./audit:/app/audit                  # append-only audit trail (ship to SIEM)
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  # Optional TLS termination with automatic HTTPS (Let's Encrypt / internal CA).
+  #   docker compose --profile tls up caddy server
+  # Point NANOSTRIKE_DOMAIN at your hostname; Caddy proxies 443 -> server:3333.
+  caddy:
+    image: caddy:2
+    profiles: ["tls"]
+    depends_on: [server]
+    ports:
+      - "443:443"
+      - "80:80"
+    environment:
+      - NANOSTRIKE_DOMAIN=${NANOSTRIKE_DOMAIN:-localhost}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,5 @@
+/target
+/dist
+.git
+.DS_Store
+config/llm.json

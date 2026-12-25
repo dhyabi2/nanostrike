@@ -1,0 +1,22 @@
+/target
+# Secrets — never commit API keys or auth tokens
+/config/llm.json
+/config/security.json
+/llm.json
+**/*.local.json
+.DS_Store
+
+# Generated engagement artifacts
+/evidence
+/reports
+/audit
+
+# Appliance build artifacts
+/deploy/dist
+/deploy/packer/output-*
+*.qcow2
+*.ova
+
+# Python bytecode
+__pycache__/
+*.pyc

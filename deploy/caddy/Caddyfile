@@ -1,0 +1,25 @@
+# Automatic HTTPS in front of the NanoStrike control plane.
+#
+# Caddy obtains and renews a certificate automatically (public Let's Encrypt for
+# a real domain, or its internal CA for a private hostname) and reverse-proxies
+# to the server container on :3333. This gives the deployment transport security
+# (TLS) without compiling certificate handling into the Rust binary.
+#
+# Set the hostname with the NANOSTRIKE_DOMAIN environment variable (see docker-compose).
+# For a private/internal name with no public DNS, use `tls internal`.
+
+{$NANOSTRIKE_DOMAIN:localhost} {
+	encode gzip
+	reverse_proxy server:3333
+
+	# For an internal CA (no public domain), uncomment:
+	# tls internal
+
+	header {
+		# Baseline hardening headers.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+}

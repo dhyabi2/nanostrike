@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NanoStrike — Instant, feeless security testing</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Header -->
+    <header id="topbar">
+      <div class="brand">
+        <div class="mark">NS</div>
+        <div class="brand-text">
+          <div class="brand-name">NanoStrike</div>
+          <div class="brand-sub" id="brand-sub">Instant, feeless security testing</div>
+        </div>
+      </div>
+      <div class="controls" id="controls"></div>
+    </header>
+
+    <!-- Sidebar -->
+    <nav id="sidebar"></nav>
+
+    <!-- Main content -->
+    <main id="content"></main>
+
+    <!-- Status bar -->
+    <footer id="statusbar"></footer>
+
+    <!-- Debug console (optional, toggled) -->
+    <section id="console" class="hidden">
+      <div class="console-head">
+        <span>debug console</span>
+        <div class="console-actions">
+          <button id="console-clear" class="mini">clear</button>
+          <button id="console-close" class="mini">×</button>
+        </div>
+      </div>
+      <div id="console-body"></div>
+    </section>
+  </div>
+  <script src="/app.js?v=7"></script>
+</body>
+</html>
