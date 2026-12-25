@@ -868,6 +868,20 @@ impl Engine {
             .map(|p| json!({ "host": p.host, "reachable": p.reachable, "status": p.status, "server": p.server, "title": p.title, "tech": p.tech }))
             .collect();
 
+        // Real attack-graph topology (nodes + index-pair edges) from the crawl.
+        let graph_nodes: Vec<Value> = self
+            .recon
+            .nodes
+            .iter()
+            .map(|n| json!({ "label": n.label, "host": n.host, "root": n.root }))
+            .collect();
+        let graph_edges: Vec<Value> = self
+            .recon
+            .edges
+            .iter()
+            .map(|e| json!([e[0], e[1]]))
+            .collect();
+
         json!({
             "run": self.run_label(),
             "speed": speed,
@@ -894,6 +908,7 @@ impl Engine {
                 "langs": self.recon.langs, "attack_surface": self.recon.attack_surface,
                 "graph_nodes": self.recon.graph_nodes, "graph_edges": self.recon.graph_edges, "param_splits": self.recon.param_splits,
                 "ready": self.recon.ready, "probes": probes,
+                "graph": { "nodes": graph_nodes, "edges": graph_edges },
             },
             "operators": ops,
             "arsenal": arsenal,

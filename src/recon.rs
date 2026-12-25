@@ -7,7 +7,7 @@
 //! link/param crawl (page- and depth-capped). CIDR / bare socket targets are
 //! left to the container scanners (nmap et al.) — they are not HTTP-probed here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 #[derive(Clone, Default)]
@@ -20,6 +20,15 @@ pub struct HostProbe {
     pub tech: Vec<String>,
 }
 
+/// A real node in the attack graph: one URL the crawl actually observed.
+/// `label` is the path (host for a root), `root` marks a seed/entry host.
+#[derive(Clone, Default)]
+pub struct GraphNode {
+    pub label: String,
+    pub host: String,
+    pub root: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct ReconFacts {
     pub probes: Vec<HostProbe>,
@@ -29,8 +38,14 @@ pub struct ReconFacts {
     pub graph_edges: u32,
     pub param_splits: u32,
     pub ready: bool,
+    /// Real attack-graph topology observed by the crawl (not just counts).
+    /// `edges` are index pairs into `nodes`. Rendered by the UI as-is.
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<[u32; 2]>,
 }
 
+/// Cap the exported topology so the snapshot stays small on large crawls.
+const MAX_GRAPH_NODES: usize = 240;
 const MAX_PAGES_PER_HOST: usize = 10;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -163,7 +178,41 @@ fn probe_host(agent: &ureq::Agent, url: &str) -> (HostProbe, Vec<String>, BTreeS
     }
 }
 
+/// The path label for a graph node (host for a root URL, path otherwise).
+fn path_of(url: &str, host: &str) -> String {
+    let rest = url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    match rest.find('/') {
+        Some(i) if rest.len() - i > 1 => rest[i..].trim_end_matches('/').to_string(),
+        _ => host.to_string(),
+    }
+}
+
+/// Return the node index for `url`, inserting it if unseen.
+fn intern(
+    url: &str,
+    host: &str,
+    root: bool,
+    nodes: &mut Vec<GraphNode>,
+    idx: &mut BTreeMap<String, u32>,
+) -> u32 {
+    if let Some(&i) = idx.get(url) {
+        return i;
+    }
+    let i = nodes.len() as u32;
+    nodes.push(GraphNode {
+        label: path_of(url, host),
+        host: host.to_string(),
+        root,
+    });
+    idx.insert(url.to_string(), i);
+    i
+}
+
 /// Shallow same-host crawl: probe the root, then up to a few same-host links.
+/// Captures the real node/edge topology it observes (not only counts), so the
+/// UI renders the engine's actual attack graph rather than a synthetic scatter.
 fn crawl_host(agent: &ureq::Agent, root: &str, facts: &mut ReconFacts) {
     let root_host = host_of(root);
     let (root_probe, links, mut params) = probe_host(agent, root);
@@ -172,39 +221,68 @@ fn crawl_host(agent: &ureq::Agent, root: &str, facts: &mut ReconFacts) {
     if !reachable {
         return;
     }
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    seen.insert(root.trim_end_matches('/').to_string());
-    let mut edges = links.len() as u32;
-    // Same-host targets to visit (depth 1).
+
+    let mut nodes: Vec<GraphNode> = Vec::new();
+    let mut idx: BTreeMap<String, u32> = BTreeMap::new();
+    let mut edges: Vec<[u32; 2]> = Vec::new();
+    let root_key = root.trim_end_matches('/').to_string();
+    let root_idx = intern(&root_key, &root_host, true, &mut nodes, &mut idx);
+
+    let mut edge_count = links.len() as u32;
     let mut queue: Vec<String> = Vec::new();
+    let mut queued: BTreeSet<String> = BTreeSet::new();
+    queued.insert(root_key);
+
+    // Record edges from the root to each same-host link it exposes.
     for l in &links {
         if let Some(abs) = resolve(root, l) {
             if host_of(&abs) == root_host {
                 let key = abs.trim_end_matches('/').to_string();
-                if seen.insert(key.clone()) && queue.len() < MAX_PAGES_PER_HOST {
+                let ci = intern(&key, &root_host, false, &mut nodes, &mut idx);
+                edges.push([root_idx, ci]);
+                if queued.insert(key) && queue.len() < MAX_PAGES_PER_HOST {
                     queue.push(abs);
                 }
             }
         }
     }
+    // Depth-1: visit queued pages and record their same-host adjacency.
     for u in queue {
+        let u_key = u.trim_end_matches('/').to_string();
+        let from = intern(&u_key, &root_host, false, &mut nodes, &mut idx);
         let (_p, l2, p2) = probe_host(agent, &u);
-        edges += l2.len() as u32;
+        edge_count += l2.len() as u32;
         for k in p2 {
             params.insert(k);
         }
         for l in &l2 {
             if let Some(abs) = resolve(&u, l) {
                 if host_of(&abs) == root_host {
-                    seen.insert(abs.trim_end_matches('/').to_string());
+                    let key = abs.trim_end_matches('/').to_string();
+                    let ci = intern(&key, &root_host, false, &mut nodes, &mut idx);
+                    edges.push([from, ci]);
                 }
             }
         }
     }
-    facts.graph_nodes += seen.len() as u32;
-    facts.graph_edges += edges;
+
+    // Append this host's subgraph to the rollup, offsetting edge indices.
+    if facts.nodes.len() < MAX_GRAPH_NODES {
+        let off = facts.nodes.len() as u32;
+        let keep = MAX_GRAPH_NODES - facts.nodes.len();
+        let take = nodes.len().min(keep) as u32;
+        for e in &edges {
+            if e[0] < take && e[1] < take {
+                facts.edges.push([e[0] + off, e[1] + off]);
+            }
+        }
+        facts.nodes.extend(nodes.into_iter().take(take as usize));
+    }
+
+    facts.graph_nodes += idx.len() as u32;
+    facts.graph_edges += edge_count;
     facts.param_splits += params.len() as u32;
-    facts.attack_surface += seen.len() as u32 + params.len() as u32;
+    facts.attack_surface += idx.len() as u32 + params.len() as u32;
 }
 
 /// Detect source languages by scanning a checkout directory (whitebox input).

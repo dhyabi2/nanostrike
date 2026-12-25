@@ -438,8 +438,24 @@ function viewDashboard(){
   kpis.appendChild(kpi('Approvals',String(m.pending_approvals),m.pending_approvals?COL.danger:COL.idle,`${m.scope_denials} denied`,COL.dim));
   wrap.appendChild(kpis);
 
+  // ───────── 60% of the page: the live attack graph from the engine ─────────
+  const gh=Math.max(360,Math.round((window.innerHeight||820)*0.60));
+  const gcard=card(null);
+  const ghead=el('div',{style:'display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap'});
+  ghead.appendChild(el('h3',{style:'margin:0'},'Attack Graph'));
+  ghead.appendChild(badge(S.recon.ready?'recon complete':'mapping…',S.recon.ready?COL.ok:COL.warn));
+  ghead.appendChild(el('span',{class:'faint',style:'font-size:10.5px'},`${S.recon.graph_nodes} nodes · ${S.recon.graph_edges} edges · ${S.recon.param_splits} param splits`));
+  const legend=el('div',{style:'display:flex;gap:10px;align-items:center;margin-left:auto;font-size:9.5px;color:'+COL.dim});
+  const dot=(c,t)=>el('span',{style:'display:inline-flex;gap:4px;align-items:center'},[el('span',{style:`width:8px;height:8px;border-radius:50%;background:${c}`}),el('span',{},t)]);
+  legend.appendChild(dot(COL.accent,'entry')); legend.appendChild(dot(COL.crit,'hub')); legend.appendChild(dot(COL.info,'page'));
+  ghead.appendChild(legend);
+  gcard.appendChild(ghead);
+  const cv=el('canvas',{id:'gcv'}); gcard.appendChild(cv);
+  setTimeout(()=>drawGraph(cv,gh),0);
+  wrap.appendChild(gcard);
+
+  // ───────── remaining 40%: vitals · live log · advisor ─────────
   const row=el('div',{class:'row top'});
-  // vitals
   const left=el('div',{class:'col',style:'flex:0 0 320px'});
   const vit=card('Mission Vitals');
   const dw=el('div',{class:'donut-wrap'});
@@ -451,14 +467,12 @@ function viewDashboard(){
   left.appendChild(vit);
   const sev=card('Severity Mix'); sev.appendChild(severityBars()); left.appendChild(sev);
 
-  // live log
   const mid=el('div',{class:'col',style:'flex:1'});
-  const lg=card('Live Activity'); const logBox=el('div',{class:'log',style:'max-height:540px'});
+  const lg=card('Live Activity'); const logBox=el('div',{class:'log',style:'max-height:300px'});
   S.log.forEach(e=>logBox.appendChild(logLine(e)));
   lg.appendChild(logBox); mid.appendChild(lg);
   setTimeout(()=>{logBox.scrollTop=logBox.scrollHeight;},0);
 
-  // LLM advisor + loop intel
   const right=el('div',{class:'col',style:'flex:0 0 320px'});
   right.appendChild(loopIntel());
   right.appendChild(llmAdvisor());
@@ -732,11 +746,72 @@ function viewRecon(){
   row.appendChild(left); row.appendChild(right);
   return row;
 }
-function drawGraph(cv){
-  const W=cv.clientWidth,H=420,dpr=window.devicePixelRatio||1;
-  cv.width=W*dpr;cv.height=H*dpr;cv.style.height=H+'px'; const g=cv.getContext('2d');g.scale(dpr,dpr);g.clearRect(0,0,W,H);
+// Render the REAL attack graph the engine's crawl observed: nodes = URLs it
+// actually saw, edges = the links between them. Node positions are a
+// deterministic radial layout by crawl depth (entries at the center, deeper
+// pages outward) — only the layout is computed; the topology is the engine's.
+function drawGraph(cv,H){
+  H = H || 420;
+  const W=cv.clientWidth,dpr=window.devicePixelRatio||1;
+  cv.width=W*dpr;cv.height=H*dpr;cv.style.height=H+'px';
+  const g=cv.getContext('2d');g.scale(dpr,dpr);g.clearRect(0,0,W,H);
+  const G=(S.recon&&S.recon.graph)||null;
+  const nodes=(G&&G.nodes)||[], edges=(G&&G.edges)||[];
+  const N=nodes.length;
+  if(N===0){
+    if(S.recon.graph_nodes>0) return drawGraphSynthetic(g,W,H);  // older snapshot: counts only
+    g.fillStyle=COL.faint;g.font='12px sans-serif';g.textAlign='center';
+    g.fillText('attack graph builds as the engine crawls the in-scope hosts',W/2,H/2);g.textAlign='left';return;
+  }
+  // adjacency + degree
+  const adj=Array.from({length:N},()=>[]), deg=new Array(N).fill(0);
+  edges.forEach(e=>{const a=e[0],b=e[1]; if(a<N&&b<N&&a!==b){adj[a].push(b);adj[b].push(a);deg[a]++;deg[b]++;}});
+  // BFS depth from the real entry (root) nodes
+  const depth=new Array(N).fill(-1), q=[];
+  nodes.forEach((nd,i)=>{ if(nd.root){depth[i]=0;q.push(i);} });
+  if(!q.length){ depth[0]=0; q.push(0); }
+  for(let h=0;h<q.length;h++){ const u=q[h]; adj[u].forEach(v=>{ if(depth[v]<0){depth[v]=depth[u]+1;q.push(v);} }); }
+  let maxD=0; for(let i=0;i<N;i++) if(depth[i]>maxD) maxD=depth[i];
+  const orphanD=maxD+1; for(let i=0;i<N;i++) if(depth[i]<0) depth[i]=orphanD;
+  const ringMax=Math.max(maxD,orphanD>maxD&&nodes.some((_,i)=>depth[i]===orphanD)?orphanD:maxD);
+  // group by depth → concentric rings
+  const byD={}; for(let i=0;i<N;i++){(byD[depth[i]]=byD[depth[i]]||[]).push(i);}
+  const cx=W/2, cy=H/2, pad=40;
+  const Rmax=Math.max(50, Math.min(W,H)/2 - pad);
+  const step=ringMax>0?Rmax/ringMax:0;
+  const pos=new Array(N);
+  Object.keys(byD).forEach(dk=>{
+    const d=+dk, grp=byD[dk];
+    const r = d===0 ? (grp.length>1?step*0.4:0) : d*step;
+    grp.forEach((idx,k)=>{ const a=(k/grp.length)*Math.PI*2 + d*0.7;
+      pos[idx]=[cx+Math.cos(a)*r, cy+Math.sin(a)*r]; });
+  });
+  // edges
+  g.strokeStyle=hexA(COL.strokeHi,0.38);g.lineWidth=1;
+  edges.forEach(e=>{const a=e[0],b=e[1]; if(pos[a]&&pos[b]){g.beginPath();g.moveTo(pos[a][0],pos[a][1]);g.lineTo(pos[b][0],pos[b][1]);g.stroke();}});
+  // nodes — hubs (high real degree) stand out; entries accented
+  const maxDeg=Math.max(1,...deg), hotCut=Math.max(3,maxDeg*0.6);
+  for(let i=0;i<N;i++){ const p=pos[i]; if(!p) continue; const nd=nodes[i];
+    const hub=deg[i]>=hotCut, orphan=depth[i]===orphanD;
+    const c=nd.root?COL.accent:hub?COL.crit:orphan?COL.idle:COL.info;
+    const rad=nd.root?6.5:hub?5.5:3.5;
+    g.fillStyle=c;g.beginPath();g.arc(p[0],p[1],rad,0,7);g.fill();
+    if(nd.root||hub){g.strokeStyle=hexA(c,0.5);g.lineWidth=1;g.beginPath();g.arc(p[0],p[1],rad+3.5,0,7);g.stroke();}
+  }
+  // labels: entries + the few busiest hubs
+  const lab=new Set(); nodes.forEach((nd,i)=>{ if(nd.root) lab.add(i); });
+  [...Array(N).keys()].sort((a,b)=>deg[b]-deg[a]).slice(0,4).forEach(i=>{ if(deg[i]>0) lab.add(i); });
+  g.font='10px sans-serif';
+  lab.forEach(i=>{ const p=pos[i]; if(!p) return; const nd=nodes[i];
+    g.fillStyle=nd.root?COL.accent:COL.dim; g.fillText(String(nd.label||'').slice(0,26),p[0]+9,p[1]+3.5); });
+  // caption
+  const fN=(S.findings||[]).length;
+  g.fillStyle=COL.dim;g.font='10.5px sans-serif';
+  g.fillText(`${N} nodes · ${edges.length} edges · ${maxD} hops · ${fN} findings — live from the engine crawl`,12,H-12);
+}
+// Fallback only for snapshots that carry counts but no topology.
+function drawGraphSynthetic(g,W,H){
   const n=Math.min(36,S.recon.graph_nodes);
-  if(n===0){ g.fillStyle=COL.faint;g.font='12px sans-serif';g.textAlign='center';g.fillText('attack graph builds during recon',W/2,H/2);g.textAlign='left';return; }
   let seed=0x9E3779B9 ^ (n*2654435761>>>0);
   const rng=()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return ((seed>>>0)/4294967295);};
   const pad=28, pts=[];
@@ -748,7 +823,7 @@ function drawGraph(cv){
   pts.forEach((p,i)=>{const isHot=i<hot;const c=isHot?COL.crit:(i%4===0?COL.accent:COL.info);
     g.fillStyle=c;g.beginPath();g.arc(p[0],p[1],isHot?6:4,0,7);g.fill();
     if(isHot){g.strokeStyle=hexA(c,0.5);g.beginPath();g.arc(p[0],p[1],9,0,7);g.stroke();}});
-  g.fillStyle=COL.dim;g.font='10.5px sans-serif';g.fillText(`${n} nodes · ${edges} edges · ${hot} hot paths`,12,H-12);
+  g.fillStyle=COL.dim;g.font='10.5px sans-serif';g.fillText(`${n} nodes · ${edges} edges · ${hot} hot paths (counts only)`,12,H-12);
 }
 
 /* ---------- Arsenal ---------- */
