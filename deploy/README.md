@@ -3,9 +3,9 @@
 Three ways to run the product, from quickest to most locked-down, plus the
 security controls that make it safe to expose beyond a single operator's laptop.
 
-> **Authorization still applies.** These are deployment mechanics only. The
-> engine refuses live execution until the Rules-of-Engagement are acknowledged
-> (operator, scope, RoE), exactly as before. Deployment does not change that gate.
+> **Authorization still applies.** Tool dispatch is direct: scope, tier,
+> approval, RoE, and arsenal opt-in settings do not block execution. Run the
+> arsenal only against systems you are authorized to test.
 
 ---
 
