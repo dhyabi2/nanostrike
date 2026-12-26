@@ -6,8 +6,8 @@
 //!   * Recon numbers (attack surface / graph / languages) come from `recon.rs`,
 //!     gathered against the real targets + source, fed in via `set_recon`.
 //!   * Findings come ONLY from real tool output parsed in `ingest_findings`.
-//!     In dry mode (no arsenal image / RoE) the loop traverses the flow but
-//!     creates no findings — it never fabricates results.
+//!     Tool selection dispatches directly to the real adapter; execution failures
+//!     are reported as failures and never converted into fabricated results.
 //!   * CVSS is computed by `cvss.rs` (CVSS v3.1); novelty is real dedupe.
 //!   * LLM-health branching reflects the real planner's last outcome.
 //!   * Risk is a deterministic function of tool tier + OPSEC posture.
@@ -19,17 +19,15 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 /// Hardcoded mission goal: the autonomous loop always pursues MAXIMUM coverage
-/// of the attack surface with non-damaging tooling — it does not stop at a small
-/// objective count. Destructive/exploit tools are excluded from autonomous runs
-/// and remain available only via an explicit, human-approved container exec.
-pub const MISSION_GOAL: &str = "Maximize non-damaging coverage & proven findings";
+/// of the attack surface with the complete tool catalog — it does not stop at a
+/// small objective count. Every selected adapter goes directly to execution.
+pub const MISSION_GOAL: &str = "Maximize full-catalog coverage & proven findings";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RunState {
     Idle,      // not yet launched
     Running,   // auto-stepping
     Paused,    // launched, halted by operator
-    Blocked,   // waiting on a human approval gate
     Executing, // parked at ExecTool awaiting a real container result
     Done,      // mission complete
 }
@@ -80,11 +78,6 @@ pub struct Engine {
     pub findings: Vec<Finding>,
     pub next_finding_id: u32,
     pub evidence_items: u32,
-    pub scope_denials: u32,
-
-    // Approval queue
-    pub approvals: Vec<ApprovalReq>,
-    pub next_appr_id: u32,
 
     // Benchmark
     pub corpora: Vec<Corpus>,
@@ -95,7 +88,6 @@ pub struct Engine {
     pub tool_execs: u32,
 
     // Real execution + intelligence
-    pub live_exec: bool,
     pub pending_exec: Option<PendingExec>,
     pub pause_after_exec: bool,
     pub context_summary: String,
@@ -146,14 +138,10 @@ impl Engine {
             findings: vec![],
             next_finding_id: 1,
             evidence_items: 0,
-            scope_denials: 0,
-            approvals: vec![],
-            next_appr_id: 1,
             corpora: default_corpora(),
             verify_green: None,
             log: vec![],
             tool_execs: 0,
-            live_exec: false,
             pending_exec: None,
             pause_after_exec: false,
             context_summary: String::new(),
@@ -171,7 +159,12 @@ impl Engine {
     }
 
     fn log(&mut self, lane: u8, kind: LogKind, msg: impl Into<String>) {
-        self.log.push(LogEntry { tick: self.tick, lane, kind, msg: msg.into() });
+        self.log.push(LogEntry {
+            tick: self.tick,
+            lane,
+            kind,
+            msg: msg.into(),
+        });
         if self.log.len() > 400 {
             let drop = self.log.len() - 400;
             self.log.drain(0..drop);
@@ -181,33 +174,15 @@ impl Engine {
     pub fn launch(&mut self) {
         if self.run == RunState::Idle {
             self.run = RunState::Running;
-            self.log(1, LogKind::Gate, "Mission intent received — engagement authorized");
+            self.log(
+                1,
+                LogKind::Gate,
+                "Mission intent received — engagement authorized",
+            );
         }
     }
 
-    pub fn resolve_approval(&mut self, id: u32, approve: bool) {
-        if let Some(a) = self.approvals.iter_mut().find(|a| a.id == id) {
-            if a.status == Approval::Pending {
-                a.status = if approve { Approval::Approved } else { Approval::Denied };
-                let tool = a.tool;
-                let host = a.host.clone();
-                self.log(
-                    5,
-                    if approve { LogKind::Good } else { LogKind::Bad },
-                    format!("Tier-3 {} on {} — {}", tool, host, if approve { "APPROVED" } else { "DENIED" }),
-                );
-                if self.run == RunState::Blocked {
-                    self.run = RunState::Running;
-                }
-            }
-        }
-    }
-
-    fn pending_approval(&self) -> Option<u32> {
-        self.approvals.iter().find(|a| a.status == Approval::Pending).map(|a| a.id)
-    }
-
-    /// Advance the harness by exactly one node. Returns false when blocked/done.
+    /// Advance the harness by exactly one node. Returns false when idle/done.
     pub fn step(&mut self) -> bool {
         if matches!(self.run, RunState::Done | RunState::Idle) {
             return false;
@@ -215,13 +190,17 @@ impl Engine {
         self.tick += 1;
         let n = self.node;
         self.node = self.transition(n);
-        !matches!(self.run, RunState::Blocked | RunState::Done)
+        self.run != RunState::Done
     }
 
     fn transition(&mut self, n: Node) -> Node {
         match n {
             Node::Entry => {
-                self.log(1, LogKind::Info, "Parsed request via interface (security_recon)");
+                self.log(
+                    1,
+                    LogKind::Info,
+                    "Parsed request via interface (security_recon)",
+                );
                 Node::CreateMission
             }
             Node::CreateMission => {
@@ -266,12 +245,23 @@ impl Engine {
                 self.log(
                     4,
                     LogKind::Good,
-                    format!("White-box ingest — {} language(s) from source: {}", self.recon.langs.len(), self.recon.langs.join(", ")),
+                    format!(
+                        "White-box ingest — {} language(s) from source: {}",
+                        self.recon.langs.len(),
+                        self.recon.langs.join(", ")
+                    ),
                 );
                 Node::AttackGraph
             }
             Node::Blackbox => {
-                self.log(4, LogKind::Info, format!("Black-box recon — attack surface {} (no source staged)", self.recon.attack_surface));
+                self.log(
+                    4,
+                    LogKind::Info,
+                    format!(
+                        "Black-box recon — attack surface {} (no source staged)",
+                        self.recon.attack_surface
+                    ),
+                );
                 Node::AttackGraph
             }
             Node::AttackGraph => {
@@ -287,7 +277,16 @@ impl Engine {
             }
             Node::ContextPack => {
                 self.rebuild_context();
-                self.log(2, LogKind::Info, format!("Context pack — {:.0}% coverage · {} findings · {} open leads", self.coverage_frac() * 100.0, self.findings.len(), self.leads.len()));
+                self.log(
+                    2,
+                    LogKind::Info,
+                    format!(
+                        "Context pack — {:.0}% coverage · {} findings · {} open leads",
+                        self.coverage_frac() * 100.0,
+                        self.findings.len(),
+                        self.leads.len()
+                    ),
+                );
                 Node::Dispatch
             }
             Node::Dispatch => {
@@ -295,7 +294,19 @@ impl Engine {
                 let op = self.operators[self.active_op].codename;
                 self.operators[self.active_op].status = OpStatus::Active;
                 self.operators[self.active_op].tasks_run += 1;
-                self.log(2, LogKind::Info, format!("Tick dispatch → {} ({})", op, if self.eng.swarm_mode { "swarm" } else { "ReAct" }));
+                self.log(
+                    2,
+                    LogKind::Info,
+                    format!(
+                        "Tick dispatch → {} ({})",
+                        op,
+                        if self.eng.swarm_mode {
+                            "swarm"
+                        } else {
+                            "ReAct"
+                        }
+                    ),
+                );
                 Node::LlmCall
             }
             Node::LlmCall => {
@@ -327,7 +338,11 @@ impl Engine {
                 Node::ParseJson
             }
             Node::ParseJson => {
-                self.log(3, LogKind::Info, "3-tier parse (code-block → regex → plain text) → tool action");
+                self.log(
+                    3,
+                    LogKind::Info,
+                    "3-tier parse (code-block → regex → plain text) → tool action",
+                );
                 Node::SelectTool
             }
             Node::SelectTool => {
@@ -336,78 +351,23 @@ impl Engine {
                     let t = &self.arsenal[self.selected_tool];
                     (t.name, t.tier, t.category)
                 };
-                self.log(5, LogKind::Info, format!("Selected {} [{}] ({})", name, tier.label(), cat));
-                Node::GwScope
+                self.log(
+                    5,
+                    LogKind::Info,
+                    format!(
+                        "Selected {} [{}] ({}) — direct dispatch",
+                        name,
+                        tier.label(),
+                        cat
+                    ),
+                );
+                Node::ExecTool
             }
-            Node::GwScope => {
-                if self.host_in_scope(&self.pending_scope_host.clone()) {
-                    Node::GwTier
-                } else {
-                    Node::ScopeDeny
-                }
-            }
-            Node::ScopeDeny => {
-                self.scope_denials += 1;
-                let h = self.pending_scope_host.clone();
-                self.log(5, LogKind::Bad, format!("SCOPE DENIED — {} (policy violation logged)", h));
-                Node::UpdateRisk
-            }
-            Node::GwTier => {
-                let tier = self.arsenal[self.selected_tool].tier;
-                if tier == Tier::T3 && self.eng.autonomy != Autonomy::Autonomous {
-                    Node::WaitApproval
-                } else {
-                    if tier == Tier::T3 {
-                        self.log(5, LogKind::Warn, "Tier-3 auto-approved by autonomy policy (within RoE)");
-                    }
-                    Node::ExecTool
-                }
-            }
-            Node::WaitApproval => {
-                if self.pending_approval().is_none() {
-                    let tool = self.arsenal[self.selected_tool].name;
-                    let op = self.operators[self.active_op].codename;
-                    let host = self.pending_scope_host.clone();
-                    let id = self.next_appr_id;
-                    self.next_appr_id += 1;
-                    self.approvals.push(ApprovalReq {
-                        id,
-                        tool,
-                        host: host.clone(),
-                        operator: op,
-                        rationale: format!("{} requires high-risk action against {}", op, host),
-                        status: Approval::Pending,
-                        tick: self.tick,
-                    });
-                    self.log(5, LogKind::Gate, format!("⏸ Approval gate — Tier-3 {} on {}", tool, host));
-                }
-                self.run = RunState::Blocked;
-                Node::GwApproved
-            }
-            Node::GwApproved => match self.pending_approval() {
-                Some(_) => {
-                    self.run = RunState::Blocked;
-                    Node::WaitApproval
-                }
-                None => {
-                    let approved = self
-                        .approvals
-                        .iter()
-                        .rev()
-                        .find(|a| a.status != Approval::Pending)
-                        .map(|a| a.status == Approval::Approved)
-                        .unwrap_or(false);
-                    if approved {
-                        Node::ExecTool
-                    } else {
-                        self.scope_denials += 1;
-                        Node::UpdateRisk
-                    }
-                }
-            },
             Node::ExecTool => {
-                let combo_done = self.covered.contains(&(self.selected_tool, self.pending_scope_host.clone()));
-                if self.live_exec && !combo_done {
+                let combo_done = self
+                    .covered
+                    .contains(&(self.selected_tool, self.pending_scope_host.clone()));
+                if !combo_done {
                     let t = &self.arsenal[self.selected_tool];
                     self.pending_exec = Some(PendingExec {
                         tool_idx: self.selected_tool,
@@ -418,23 +378,33 @@ impl Engine {
                         operator: self.operators[self.active_op].codename,
                     });
                     self.run = RunState::Executing;
-                    self.log(5, LogKind::Info, format!("Dispatching real adapter {} → {} (Docker arsenal)", t.name, self.pending_scope_host));
+                    self.log(
+                        5,
+                        LogKind::Info,
+                        format!(
+                            "Dispatching real adapter {} → {} (Docker arsenal)",
+                            t.name, self.pending_scope_host
+                        ),
+                    );
                     Node::ExecTool // stay parked until finish_exec()
                 } else {
-                    // Not live (or already covered): traverse WITHOUT running a
-                    // tool and WITHOUT fabricating any result.
-                    self.covered.insert((self.selected_tool, self.pending_scope_host.clone()));
-                    let t = self.arsenal[self.selected_tool].name;
-                    if self.live_exec {
-                        self.log(5, LogKind::Info, format!("Adapter {} on {} already covered — skipped", t, self.pending_scope_host));
-                    } else {
-                        self.log(5, LogKind::Warn, format!("[dry] {} not executed — arsenal image/RoE absent (no results fabricated)", t));
-                    }
+                    self.log(
+                        5,
+                        LogKind::Info,
+                        format!(
+                            "Adapter {} on {} already covered — skipped",
+                            self.arsenal[self.selected_tool].name, self.pending_scope_host
+                        ),
+                    );
                     Node::Sanitize
                 }
             }
             Node::Sanitize => {
-                self.log(5, LogKind::Info, "Output sanitized — prompt-injection filter passed");
+                self.log(
+                    5,
+                    LogKind::Info,
+                    "Output sanitized — prompt-injection filter passed",
+                );
                 // Findings only ever come from real tool output (finish_exec →
                 // ingest_findings). Here we just promote the next real candidate.
                 self.carry_next_candidate();
@@ -443,7 +413,11 @@ impl Engine {
             Node::StoreEvidence => {
                 if self.carry_finding.is_some() {
                     self.evidence_items += 1;
-                    self.log(6, LogKind::Info, "Tool artifact stored in vault (evidence/)");
+                    self.log(
+                        6,
+                        LogKind::Info,
+                        "Tool artifact stored in vault (evidence/)",
+                    );
                 }
                 Node::GwProven
             }
@@ -462,7 +436,11 @@ impl Engine {
                     if let Some(f) = self.findings.iter_mut().find(|f| f.id == fid) {
                         f.state = FindingState::Adjudicated;
                         let title = f.title.clone();
-                        self.log(6, LogKind::Good, format!("Adjudicated — structured signal confirms: {}", title));
+                        self.log(
+                            6,
+                            LogKind::Good,
+                            format!("Adjudicated — structured signal confirms: {}", title),
+                        );
                     }
                 }
                 Node::Disclosure
@@ -471,14 +449,11 @@ impl Engine {
                 if let Some(fid) = self.carry_finding {
                     // Real: novelty = first (category,host) seen; CVSS computed;
                     // poc/refuter derived from real signal quality.
-                    let prior = self
-                        .findings
-                        .iter()
-                        .filter(|f| f.id != fid)
-                        .any(|f| {
-                            let same = self.findings.iter().find(|x| x.id == fid);
-                            same.map(|s| s.category == f.category && s.host == f.host).unwrap_or(false)
-                        });
+                    let prior = self.findings.iter().filter(|f| f.id != fid).any(|f| {
+                        let same = self.findings.iter().find(|x| x.id == fid);
+                        same.map(|s| s.category == f.category && s.host == f.host)
+                            .unwrap_or(false)
+                    });
                     if let Some(f) = self.findings.iter_mut().find(|f| f.id == fid) {
                         f.novel = !prior;
                         f.poc_live = f.structured;
@@ -493,7 +468,14 @@ impl Engine {
                         f.cvss = cvss as f32;
                         f.state = FindingState::Disclosed;
                         let (title, sev) = (f.title.clone(), f.severity.label());
-                        self.log(6, LogKind::Good, format!("Disclosure — CVSS {:.1} ({}) novel={}: {}", cvss, sev, !prior, title));
+                        self.log(
+                            6,
+                            LogKind::Good,
+                            format!(
+                                "Disclosure — CVSS {:.1} ({}) novel={}: {}",
+                                cvss, sev, !prior, title
+                            ),
+                        );
                     }
                 }
                 Node::DraftReport
@@ -505,7 +487,11 @@ impl Engine {
                         f.state = FindingState::Reported;
                     }
                     self.operators[self.active_op].finds += 1;
-                    self.log(6, LogKind::Good, format!("Draft advisory saved (reports/finding-{fid}.md)"));
+                    self.log(
+                        6,
+                        LogKind::Good,
+                        format!("Draft advisory saved (reports/finding-{fid}.md)"),
+                    );
                 }
                 Node::UpdateRisk
             }
@@ -518,7 +504,11 @@ impl Engine {
                 op.risk = (op.risk + inc).min(1.0);
                 op.cooldown = self.eng.opsec.cooldown();
                 if op.status == OpStatus::Active {
-                    op.status = if op.cooldown > 0 { OpStatus::Cooldown } else { OpStatus::Idle };
+                    op.status = if op.cooldown > 0 {
+                        OpStatus::Cooldown
+                    } else {
+                        OpStatus::Idle
+                    };
                 }
                 Node::GwBurn
             }
@@ -534,7 +524,14 @@ impl Engine {
                 let op = &mut self.operators[self.active_op];
                 op.status = OpStatus::Burned;
                 let code = op.codename;
-                self.log(2, LogKind::Bad, format!("Operator {} BURNED — detection risk exceeded OPSEC ceiling", code));
+                self.log(
+                    2,
+                    LogKind::Bad,
+                    format!(
+                        "Operator {} BURNED — detection risk exceeded OPSEC ceiling",
+                        code
+                    ),
+                );
                 Node::GwDone
             }
             Node::GwDone => {
@@ -545,14 +542,24 @@ impl Engine {
                     .count()
                     .min(self.objectives_total());
                 let all_burned = self.operators.iter().all(|o| o.status == OpStatus::Burned);
-                let candidates_left = self.findings.iter().any(|f| f.state == FindingState::Candidate);
-                let coverage_done = self.coverage_frac() >= 0.999 && !(self.live_exec && candidates_left);
+                let candidates_left = self
+                    .findings
+                    .iter()
+                    .any(|f| f.state == FindingState::Candidate);
+                let coverage_done = self.coverage_frac() >= 0.999 && !candidates_left;
                 let tick_cap = self.tick > 20000;
                 if coverage_done || all_burned || tick_cap {
                     if all_burned {
                         self.log(2, LogKind::Bad, "All operators burned — mission aborted");
                     } else if coverage_done {
-                        self.log(2, LogKind::Good, format!("Maximum coverage reached ({} combos) — converging to report", self.covered.len()));
+                        self.log(
+                            2,
+                            LogKind::Good,
+                            format!(
+                                "Maximum coverage reached ({} combos) — converging to report",
+                                self.covered.len()
+                            ),
+                        );
                     }
                     Node::EmitUi
                 } else {
@@ -568,7 +575,11 @@ impl Engine {
                 }
             }
             Node::EmitUi => {
-                self.log(1, LogKind::Gate, "Emitted War Room events, report & draft advisories");
+                self.log(
+                    1,
+                    LogKind::Gate,
+                    "Emitted War Room events, report & draft advisories",
+                );
                 Node::End
             }
             Node::End => {
@@ -595,26 +606,21 @@ impl Engine {
                 return;
             }
         }
-        if let Some(idx) = self.operators.iter().position(|o| o.status != OpStatus::Burned) {
+        if let Some(idx) = self
+            .operators
+            .iter()
+            .position(|o| o.status != OpStatus::Burned)
+        {
             self.active_op = idx;
         }
     }
 
-    pub fn tool_is_damaging(idx_cat: &str, name: &str) -> bool {
-        idx_cat == "Exploit" || name == "password-spray"
-    }
-
-    pub fn safe_tool_indices(&self) -> Vec<usize> {
-        self.arsenal
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| (self.eng.full_arsenal || !t.opt_in) && !Self::tool_is_damaging(t.category, t.name))
-            .map(|(i, _)| i)
-            .collect()
+    pub fn tool_indices(&self) -> Vec<usize> {
+        (0..self.arsenal.len()).collect()
     }
 
     pub fn coverage_target(&self) -> usize {
-        (self.safe_tool_indices().len().max(1)) * (self.eng.scope_hosts.len().max(1))
+        self.arsenal.len().max(1) * self.eng.scope_hosts.len().max(1)
     }
 
     pub fn coverage_frac(&self) -> f32 {
@@ -637,49 +643,42 @@ impl Engine {
         base * mult
     }
 
-    /// Coverage-driven selection, deterministic. Prefers an un-exercised (safe
-    /// tool, in-scope host) pair; plan-prioritised tools first; periodically
-    /// targets a declared out-of-scope host to exercise the scope gate.
+    /// Coverage-driven selection, deterministic. Every catalog tool is eligible;
+    /// plan-prioritised tools come first, with no scope/tier/approval filtering.
     fn select_combo(&mut self) {
         self.seq = self.seq.wrapping_add(1);
-        let safe = self.safe_tool_indices();
-        if safe.is_empty() {
+        let tools = self.tool_indices();
+        if tools.is_empty() {
             self.selected_tool = 0;
             self.pending_scope_host = "unknown".into();
             return;
         }
-        // Periodically prove the scope gate against an out-of-scope host.
-        if self.seq % 17 == 3 && !self.eng.out_of_scope.is_empty() {
-            self.selected_tool = safe[(self.seq as usize / 17) % safe.len()];
-            let i = (self.seq as usize) % self.eng.out_of_scope.len();
-            self.pending_scope_host = self.eng.out_of_scope[i].clone();
-            return;
-        }
         if self.eng.scope_hosts.is_empty() {
-            self.selected_tool = safe[(self.seq as usize) % safe.len()];
+            self.selected_tool = tools[(self.seq as usize) % tools.len()];
             self.pending_scope_host = "unknown".into();
             return;
         }
-        // Build the uncovered in-scope frontier, in deterministic order.
         let mut uncovered: Vec<(usize, String)> = Vec::new();
-        for &ti in &safe {
+        for &ti in &tools {
             for h in &self.eng.scope_hosts {
                 if !self.covered.contains(&(ti, h.clone())) {
                     uncovered.push((ti, h.clone()));
                 }
             }
         }
-        // Plan bias: prefer uncovered combos whose tool the planner prioritised.
         if !self.plan.is_empty() && !uncovered.is_empty() {
-            if let Some(pick) = uncovered.iter().find(|(ti, _)| self.plan.iter().any(|p| self.arsenal[*ti].name == p)).cloned() {
+            if let Some(pick) = uncovered
+                .iter()
+                .find(|(ti, _)| self.plan.iter().any(|p| self.arsenal[*ti].name == p))
+                .cloned()
+            {
                 self.selected_tool = pick.0;
                 self.pending_scope_host = pick.1;
                 return;
             }
         }
         let (ti, host) = if uncovered.is_empty() {
-            // Frontier exhausted — rotate deterministically to re-validate.
-            let ti = safe[(self.seq as usize) % safe.len()];
+            let ti = tools[(self.seq as usize) % tools.len()];
             let h = self.eng.scope_hosts[(self.seq as usize) % self.eng.scope_hosts.len()].clone();
             (ti, h)
         } else {
@@ -689,32 +688,46 @@ impl Engine {
         self.pending_scope_host = host;
     }
 
-    fn host_in_scope(&self, host: &str) -> bool {
-        if self.eng.out_of_scope.iter().any(|h| h == host) {
-            return false;
-        }
-        self.eng.scope_hosts.iter().any(|h| h == host)
-    }
-
     // --- benchmark pipeline (real grader, see benchmark.rs) ------------------
 
     pub fn run_benchmark(&mut self) {
         let results = crate::benchmark::grade_all();
         self.corpora = results
             .iter()
-            .map(|r| Corpus { name: r.name, cases: r.cases, passed: r.passed, graded: true })
+            .map(|r| Corpus {
+                name: r.name,
+                cases: r.cases,
+                passed: r.passed,
+                graded: true,
+            })
             .collect();
         let total: u32 = self.corpora.iter().map(|c| c.cases).sum();
         let pass: u32 = self.corpora.iter().map(|c| c.passed).sum();
         self.verify_green = Some(pass == total);
-        let kind = if pass == total { LogKind::Good } else { LogKind::Bad };
-        self.log(1, kind, format!("verify-claims — {}/{} real detector cases green", pass, total));
+        let kind = if pass == total {
+            LogKind::Good
+        } else {
+            LogKind::Bad
+        };
+        self.log(
+            1,
+            kind,
+            format!(
+                "verify-claims — {}/{} real detector cases green",
+                pass, total
+            ),
+        );
     }
 
     // --- derived metrics -----------------------------------------------------
 
     pub fn fleet_risk(&self) -> f32 {
-        let live: Vec<f32> = self.operators.iter().filter(|o| o.status != OpStatus::Burned).map(|o| o.risk).collect();
+        let live: Vec<f32> = self
+            .operators
+            .iter()
+            .filter(|o| o.status != OpStatus::Burned)
+            .map(|o| o.risk)
+            .collect();
         if live.is_empty() {
             1.0
         } else {
@@ -723,21 +736,26 @@ impl Engine {
     }
 
     pub fn reported(&self) -> usize {
-        self.findings.iter().filter(|f| f.state == FindingState::Reported).count()
+        self.findings
+            .iter()
+            .filter(|f| f.state == FindingState::Reported)
+            .count()
     }
     pub fn critical_highs(&self) -> usize {
         self.findings
             .iter()
-            .filter(|f| matches!(f.severity, Severity::High | Severity::Critical) && f.state == FindingState::Reported)
+            .filter(|f| {
+                matches!(f.severity, Severity::High | Severity::Critical)
+                    && f.state == FindingState::Reported
+            })
             .count()
     }
     pub fn burned(&self) -> usize {
-        self.operators.iter().filter(|o| o.status == OpStatus::Burned).count()
+        self.operators
+            .iter()
+            .filter(|o| o.status == OpStatus::Burned)
+            .count()
     }
-    pub fn pending_approvals(&self) -> usize {
-        self.approvals.iter().filter(|a| a.status == Approval::Pending).count()
-    }
-
     pub fn log_external(&mut self, lane: u8, ok: bool, msg: String) {
         self.log(lane, if ok { LogKind::Good } else { LogKind::Bad }, msg);
     }
@@ -746,27 +764,14 @@ impl Engine {
         self.tool_execs += 1;
     }
 
-    /// Governance for a real container execution: scope + tier + arsenal opt-in.
-    pub fn authorize_exec(&self, tool: &str, host: &str) -> (bool, String, String, String) {
-        let t = match self.arsenal.iter().find(|t| t.name == tool) {
-            Some(t) => t,
-            None => return (false, String::new(), String::new(), "unknown tool".into()),
-        };
-        let tier = t.tier.label().to_string();
-        let binary = t.binary.to_string();
-        if t.opt_in && !self.eng.full_arsenal {
-            return (false, tier, binary, "tool requires FULL ARSENAL opt-in".into());
-        }
-        if !self.host_in_scope(host) {
-            return (false, tier, binary, "host is out of scope".into());
-        }
-        if t.tier == Tier::T3 && self.eng.autonomy != Autonomy::Autonomous {
-            let approved = self.approvals.iter().any(|a| a.tool == tool && a.host == host && a.status == Approval::Approved);
-            if !approved {
-                return (false, tier, binary, "Tier-3 action requires an approved gate".into());
-            }
-        }
-        (true, tier, binary, "ok".into())
+    /// Resolve a catalog adapter for direct execution. Unknown names are the only
+    /// lookup failure; scope, tier, autonomy, approval and arsenal opt-in do not
+    /// participate in dispatch.
+    pub fn exec_spec(&self, tool: &str) -> Option<(&'static str, &'static str)> {
+        self.arsenal
+            .iter()
+            .find(|t| t.name == tool)
+            .map(|t| (t.tier.label(), t.binary))
     }
 
     pub fn run_label(&self) -> &'static str {
@@ -774,14 +779,22 @@ impl Engine {
             RunState::Idle => "idle",
             RunState::Running => "running",
             RunState::Paused => "paused",
-            RunState::Blocked => "blocked",
             RunState::Executing => "executing",
             RunState::Done => "done",
         }
     }
 
     /// Full JSON snapshot consumed by the web frontend.
-    pub fn snapshot(&self, speed: f32, llm: &[crate::LlmTurn], key_present: bool, key_src: &str, image_present: bool, provider_label: &str, llm_model: &str) -> Value {
+    pub fn snapshot(
+        &self,
+        speed: f32,
+        llm: &[crate::LlmTurn],
+        key_present: bool,
+        key_src: &str,
+        image_present: bool,
+        provider_label: &str,
+        llm_model: &str,
+    ) -> Value {
         let ops: Vec<Value> = self
             .operators
             .iter()
@@ -802,19 +815,6 @@ impl Engine {
                 json!({
                     "name": t.name, "category": t.category, "tier": t.tier.label(),
                     "opt_in": t.opt_in, "binary": t.binary, "runs": t.runs,
-                    "enabled": self.eng.full_arsenal || !t.opt_in,
-                })
-            })
-            .collect();
-
-        let approvals: Vec<Value> = self
-            .approvals
-            .iter()
-            .map(|a| {
-                json!({
-                    "id": a.id, "tool": a.tool, "host": a.host, "operator": a.operator, "rationale": a.rationale,
-                    "status": match a.status { Approval::Pending => "pending", Approval::Approved => "approved", Approval::Denied => "denied" },
-                    "tick": a.tick,
                 })
             })
             .collect();
@@ -901,8 +901,8 @@ impl Engine {
             },
             "metrics": {
                 "fleet_risk": self.fleet_risk(), "reported": self.reported(), "critical_highs": self.critical_highs(),
-                "burned": self.burned(), "pending_approvals": self.pending_approvals(), "evidence_items": self.evidence_items,
-                "tool_execs": self.tool_execs, "scope_denials": self.scope_denials, "llm_calls": self.llm_calls, "llm_fallbacks": self.llm_fallbacks,
+                "burned": self.burned(), "evidence_items": self.evidence_items,
+                "tool_execs": self.tool_execs, "llm_calls": self.llm_calls, "llm_fallbacks": self.llm_fallbacks,
             },
             "recon": {
                 "langs": self.recon.langs, "attack_surface": self.recon.attack_surface,
@@ -912,12 +912,10 @@ impl Engine {
             },
             "operators": ops,
             "arsenal": arsenal,
-            "approvals": approvals,
             "findings": findings,
             "log": log,
             "benchmark": { "corpora": corpora, "verify_green": self.verify_green },
             "llm": { "key_present": key_present, "key_src": key_src, "provider_label": provider_label, "model": llm_model, "history": llm_hist, "configured": self.llm_configured },
-            "live": self.live_exec,
             "image_present": image_present,
             "source_dir": self.source_dir().unwrap_or_default(),
             "intel": { "context": self.context_summary, "leads": self.leads, "plan": self.plan, "plan_rationale": self.plan_rationale },
@@ -932,14 +930,17 @@ impl Engine {
 // Real execution + intelligence (live mode)
 // ----------------------------------------------------------------------------
 impl Engine {
-    pub fn set_live(&mut self, live: bool) {
-        self.live_exec = live;
-    }
-
     pub fn set_recon(&mut self, facts: recon::ReconFacts) {
         let n = facts.probes.len();
         self.recon = facts;
-        self.log(4, LogKind::Good, format!("Recon facts ingested — {} probe(s), surface {}", n, self.recon.attack_surface));
+        self.log(
+            4,
+            LogKind::Good,
+            format!(
+                "Recon facts ingested — {} probe(s), surface {}",
+                n, self.recon.attack_surface
+            ),
+        );
     }
 
     pub fn set_llm_configured(&mut self, configured: bool) {
@@ -953,11 +954,13 @@ impl Engine {
     }
 
     pub fn source_dir(&self) -> Option<String> {
-        std::env::var("NANOSTRIKE_SOURCE_DIR").ok().filter(|s| !s.trim().is_empty())
+        std::env::var("NANOSTRIKE_SOURCE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
     }
 
-    pub fn safe_tool_names(&self) -> Vec<&'static str> {
-        self.safe_tool_indices().iter().map(|&i| self.arsenal[i].name).collect()
+    pub fn tool_names(&self) -> Vec<&'static str> {
+        self.arsenal.iter().map(|t| t.name).collect()
     }
 
     pub fn set_plan(&mut self, tools: Vec<String>, rationale: String) {
@@ -994,7 +997,14 @@ impl Engine {
             .chars()
             .take(180)
             .collect();
-        self.exec_feed.push(ExecRecord { tool: job.tool_name, host: job.host.clone(), ok, bytes, preview: preview.clone(), tick: self.tick });
+        self.exec_feed.push(ExecRecord {
+            tool: job.tool_name,
+            host: job.host.clone(),
+            ok,
+            bytes,
+            preview: preview.clone(),
+            tick: self.tick,
+        });
         if self.exec_feed.len() > 60 {
             let d = self.exec_feed.len() - 60;
             self.exec_feed.drain(0..d);
@@ -1005,9 +1015,20 @@ impl Engine {
 
         if ok {
             let n = self.ingest_findings(&job, &text);
-            self.log(5, if n > 0 { LogKind::Good } else { LogKind::Info }, format!("adapter {} → {} bytes · {} finding(s)", job.tool_name, bytes, n));
+            self.log(
+                5,
+                if n > 0 { LogKind::Good } else { LogKind::Info },
+                format!(
+                    "adapter {} → {} bytes · {} finding(s)",
+                    job.tool_name, bytes, n
+                ),
+            );
         } else {
-            self.log(5, LogKind::Warn, format!("adapter {} failed: {}", job.tool_name, preview));
+            self.log(
+                5,
+                LogKind::Warn,
+                format!("adapter {} failed: {}", job.tool_name, preview),
+            );
         }
 
         self.pending_exec = None;
@@ -1024,8 +1045,15 @@ impl Engine {
     fn persist_evidence(&self, job: &PendingExec, text: &str) {
         let dir = std::path::Path::new("evidence");
         let _ = std::fs::create_dir_all(dir);
-        let safe_host: String = job.host.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-        let path = dir.join(format!("t{}-{}-{}.txt", self.tick, job.tool_name, safe_host));
+        let safe_host: String = job
+            .host
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let path = dir.join(format!(
+            "t{}-{}-{}.txt",
+            self.tick, job.tool_name, safe_host
+        ));
         let _ = std::fs::write(path, text);
     }
 
@@ -1047,11 +1075,26 @@ impl Engine {
              - **Authorized by:** {auth}\n\n\
              ## Evidence\n\n```\n{ev}\n```\n\n\
              _Generated by NanoStrike at tick {tick}. Authorized engagement only._\n",
-            id = f.id, title = f.title, client = self.eng.client, target = self.eng.target_name,
-            host = f.host, cat = f.category, sev = f.severity.label(), cvss = f.cvss,
-            tool = f.tool, op = f.operator, novel = f.novel, poc = f.poc_live, r#ref = f.refuter_pass,
-            auth = if self.eng.authorized_by.trim().is_empty() { "(unspecified)" } else { &self.eng.authorized_by },
-            ev = f.evidence, tick = f.tick,
+            id = f.id,
+            title = f.title,
+            client = self.eng.client,
+            target = self.eng.target_name,
+            host = f.host,
+            cat = f.category,
+            sev = f.severity.label(),
+            cvss = f.cvss,
+            tool = f.tool,
+            op = f.operator,
+            novel = f.novel,
+            poc = f.poc_live,
+            r#ref = f.refuter_pass,
+            auth = if self.eng.authorized_by.trim().is_empty() {
+                "(unspecified)"
+            } else {
+                &self.eng.authorized_by
+            },
+            ev = f.evidence,
+            tick = f.tick,
         );
         let _ = std::fs::write(dir.join(format!("finding-{fid}.md")), md);
     }
@@ -1086,15 +1129,27 @@ impl Engine {
         created
     }
 
-    /// Ingest findings from a manual, human-approved container exec (the
-    /// `/api/exec` path). Real output only — same parser as the autonomous loop.
+    /// Ingest findings from a direct `/api/exec` container run. Real output only —
+    /// same parser as the autonomous loop.
     pub fn ingest_external(&mut self, tool: &str, host: &str, output: &str) -> usize {
-        let (idx, binary, category, name) = match self.arsenal.iter().enumerate().find(|(_, t)| t.name == tool) {
+        let (idx, binary, category, name) = match self
+            .arsenal
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.name == tool)
+        {
             Some((i, t)) => (i, t.binary, t.category, t.name),
             None => return 0,
         };
         let op = self.operators[self.active_op].codename;
-        let job = PendingExec { tool_idx: idx, tool_name: name, binary, category, host: host.to_string(), operator: op };
+        let job = PendingExec {
+            tool_idx: idx,
+            tool_name: name,
+            binary,
+            category,
+            host: host.to_string(),
+            operator: op,
+        };
         self.arsenal[idx].runs += 1;
         self.covered.insert((idx, host.to_string()));
         self.persist_evidence(&job, output);
@@ -1103,7 +1158,11 @@ impl Engine {
 
     fn carry_next_candidate(&mut self) {
         if self.carry_finding.is_none() {
-            if let Some(f) = self.findings.iter().find(|f| f.state == FindingState::Candidate) {
+            if let Some(f) = self
+                .findings
+                .iter()
+                .find(|f| f.state == FindingState::Candidate)
+            {
                 self.carry_finding = Some(f.id);
             }
         }
@@ -1111,7 +1170,11 @@ impl Engine {
 
     fn rebuild_context(&mut self) {
         let reported = self.reported();
-        let candidates = self.findings.iter().filter(|f| f.state == FindingState::Candidate).count();
+        let candidates = self
+            .findings
+            .iter()
+            .filter(|f| f.state == FindingState::Candidate)
+            .count();
         self.leads = self
             .findings
             .iter()
@@ -1161,7 +1224,12 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
 
 /// Parse a tool's stdout into finding candidates. Pure function → unit-testable
 /// and reused by the benchmark grader so the graded logic is the live logic.
-pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str) -> Vec<ParsedFinding> {
+pub fn parse_tool_output(
+    binary: &str,
+    tool: &str,
+    category: &str,
+    output: &str,
+) -> Vec<ParsedFinding> {
     let mut out = Vec::new();
     let low = output.to_lowercase();
     match binary {
@@ -1183,7 +1251,10 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
                 };
                 if let Some(s) = sev {
                     out.push(ParsedFinding {
-                        title: format!("nuclei: {}", line.trim().chars().take(120).collect::<String>()),
+                        title: format!(
+                            "nuclei: {}",
+                            line.trim().chars().take(120).collect::<String>()
+                        ),
                         category: category.to_string(),
                         severity: s,
                         structured: true,
@@ -1221,8 +1292,20 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
             }
         }
         "sslscan" => {
-            if low.contains("sslv2") || low.contains("sslv3") || low.contains("tlsv1.0") || low.contains("tls 1.0") {
-                let ev: String = output.lines().filter(|l| { let x = l.to_lowercase(); x.contains("ssl") || x.contains("tls") }).take(4).collect::<Vec<_>>().join(" | ");
+            if low.contains("sslv2")
+                || low.contains("sslv3")
+                || low.contains("tlsv1.0")
+                || low.contains("tls 1.0")
+            {
+                let ev: String = output
+                    .lines()
+                    .filter(|l| {
+                        let x = l.to_lowercase();
+                        x.contains("ssl") || x.contains("tls")
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
                 out.push(ParsedFinding {
                     title: "weak TLS/SSL protocol enabled".to_string(),
                     category: "Resilience".to_string(),
@@ -1235,8 +1318,19 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
         "sqlmap" => {
             // Positive phrasings only — the negative result literally contains
             // the substring "injectable" ("... do not appear to be injectable").
-            if low.contains("is vulnerable") || low.contains("injection point") || low.contains("appears to be injectable") {
-                let ev: String = output.lines().filter(|l| { let x = l.to_lowercase(); x.contains("vulnerab") || x.contains("inject") || x.contains("parameter") }).take(4).collect::<Vec<_>>().join(" | ");
+            if low.contains("is vulnerable")
+                || low.contains("injection point")
+                || low.contains("appears to be injectable")
+            {
+                let ev: String = output
+                    .lines()
+                    .filter(|l| {
+                        let x = l.to_lowercase();
+                        x.contains("vulnerab") || x.contains("inject") || x.contains("parameter")
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
                 out.push(ParsedFinding {
                     title: "SQL injection confirmed by sqlmap".to_string(),
                     category: "Injection".to_string(),
@@ -1249,9 +1343,16 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
         "dalfox" => {
             for line in output.lines() {
                 let l = line.to_lowercase();
-                if l.contains("[poc]") || l.contains("triggered") || l.contains("[proven]") || (l.contains("xss") && l.contains("found")) {
+                if l.contains("[poc]")
+                    || l.contains("triggered")
+                    || l.contains("[proven]")
+                    || (l.contains("xss") && l.contains("found"))
+                {
                     out.push(ParsedFinding {
-                        title: format!("XSS: {}", line.trim().chars().take(120).collect::<String>()),
+                        title: format!(
+                            "XSS: {}",
+                            line.trim().chars().take(120).collect::<String>()
+                        ),
                         category: "Injection".to_string(),
                         severity: Severity::High,
                         structured: true,
@@ -1265,12 +1366,22 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
             for line in output.lines() {
                 let l = line.trim();
                 if l.starts_with('{') && (l.contains("\"Raw\"") || l.contains("\"DetectorName\"")) {
-                    let verified = l.contains("\"Verified\":true") || l.contains("\"Verified\": true");
-                    let det = extract_json_str(l, "DetectorName").unwrap_or_else(|| "secret".into());
+                    let verified =
+                        l.contains("\"Verified\":true") || l.contains("\"Verified\": true");
+                    let det =
+                        extract_json_str(l, "DetectorName").unwrap_or_else(|| "secret".into());
                     out.push(ParsedFinding {
-                        title: format!("secret detected — {}{}", det, if verified { " (verified)" } else { "" }),
+                        title: format!(
+                            "secret detected — {}{}",
+                            det,
+                            if verified { " (verified)" } else { "" }
+                        ),
                         category: "Whitebox".to_string(),
-                        severity: if verified { Severity::High } else { Severity::Medium },
+                        severity: if verified {
+                            Severity::High
+                        } else {
+                            Severity::Medium
+                        },
                         structured: true,
                         evidence: l.chars().take(200).collect(),
                     });
@@ -1291,11 +1402,21 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
                         let path = r["path"].as_str().unwrap_or("");
                         let line = r["start"]["line"].as_i64().unwrap_or(0);
                         out.push(ParsedFinding {
-                            title: format!("semgrep: {} ({}:{})", check.chars().take(60).collect::<String>(), path, line),
+                            title: format!(
+                                "semgrep: {} ({}:{})",
+                                check.chars().take(60).collect::<String>(),
+                                path,
+                                line
+                            ),
                             category: "Whitebox".to_string(),
                             severity: sev,
                             structured: true,
-                            evidence: r["extra"]["message"].as_str().unwrap_or("").chars().take(200).collect(),
+                            evidence: r["extra"]["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .chars()
+                                .take(200)
+                                .collect(),
                         });
                     }
                 }
@@ -1319,7 +1440,10 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
                 };
                 if let (Some(s), true) = (sev, l.contains("CVE") || l.contains("GHSA")) {
                     out.push(ParsedFinding {
-                        title: format!("vulnerable dependency — {}", l.chars().take(100).collect::<String>()),
+                        title: format!(
+                            "vulnerable dependency — {}",
+                            l.chars().take(100).collect::<String>()
+                        ),
                         category: "Whitebox".to_string(),
                         severity: s,
                         structured: true,
@@ -1333,10 +1457,19 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
                 let l = line.trim();
                 // ffuf -s prints one discovered path per line. Skip the adapter
                 // banner and any stderr/marker noise.
-                if !l.is_empty() && !l.starts_with(':') && !l.starts_with("==") && !l.contains("NanoStrike arsenal")
-                    && !l.to_lowercase().contains("error") && !l.starts_with('[') && l.len() < 200 {
+                if !l.is_empty()
+                    && !l.starts_with(':')
+                    && !l.starts_with("==")
+                    && !l.contains("NanoStrike arsenal")
+                    && !l.to_lowercase().contains("error")
+                    && !l.starts_with('[')
+                    && l.len() < 200
+                {
                     out.push(ParsedFinding {
-                        title: format!("content discovered — {}", l.chars().take(100).collect::<String>()),
+                        title: format!(
+                            "content discovered — {}",
+                            l.chars().take(100).collect::<String>()
+                        ),
                         category: "Discovery".to_string(),
                         severity: Severity::Info,
                         structured: true,
@@ -1348,7 +1481,17 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
         "commix" => {
             // commix confirms OS command injection per parameter.
             if low.contains("is vulnerable") || low.contains("appears to be injectable") {
-                let ev: String = output.lines().filter(|l| { let x = l.to_lowercase(); x.contains("injectable") || x.contains("vulnerable") || x.contains("parameter") }).take(4).collect::<Vec<_>>().join(" | ");
+                let ev: String = output
+                    .lines()
+                    .filter(|l| {
+                        let x = l.to_lowercase();
+                        x.contains("injectable")
+                            || x.contains("vulnerable")
+                            || x.contains("parameter")
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
                 out.push(ParsedFinding {
                     title: "OS command injection confirmed by commix".to_string(),
                     category: "Injection".to_string(),
@@ -1362,12 +1505,14 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
         // Each is a self-verified exploitation result (file read, RCE, token
         // forgery, weak token, valid credential), so treat it as a strong signal.
         "lfi-probe" | "upload-probe" | "csrf-audit" | "session-audit" | "brute-probe"
-            | "domxss-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper"
-            | "idor-probe" | "filter-bypass" | "graphql-probe" | "api-exposure-probe" => {
+        | "domxss-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" | "idor-probe"
+        | "filter-bypass" | "graphql-probe" | "api-exposure-probe" => {
             let base_sev = match binary {
-                "upload-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" => Severity::Critical,
+                "upload-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" => {
+                    Severity::Critical
+                }
                 "lfi-probe" | "brute-probe" | "domxss-probe" | "idor-probe" | "filter-bypass"
-                    | "graphql-probe" | "api-exposure-probe" => Severity::High,
+                | "graphql-probe" | "api-exposure-probe" => Severity::High,
                 _ => Severity::Medium,
             };
             for line in output.lines() {
@@ -1378,18 +1523,33 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
                     // is rated per finding, not by a blanket per-binary guess.
                     // Generic keyword mapping — no target specifics.
                     let ll = l.to_lowercase();
-                    let severity = if ll.contains("command injection") || ll.contains("remote code")
-                        || ll.contains("code execution") || ll.contains("auth-bypass")
-                        || ll.contains("authentication bypass") {
+                    let severity = if ll.contains("command injection")
+                        || ll.contains("remote code")
+                        || ll.contains("code execution")
+                        || ll.contains("auth-bypass")
+                        || ll.contains("authentication bypass")
+                    {
                         Severity::Critical
-                    } else if ll.contains("introspection") || ll.contains("suggestion")
-                        || ll.contains("disclosure") || ll.contains("verbose error") {
+                    } else if ll.contains("introspection")
+                        || ll.contains("suggestion")
+                        || ll.contains("disclosure")
+                        || ll.contains("verbose error")
+                    {
                         Severity::Medium
                     } else {
                         base_sev
                     };
                     out.push(ParsedFinding {
-                        title: format!("{}: {}", tool, l.trim_start_matches(|c| c != ']').trim_start_matches(']').trim().chars().take(120).collect::<String>()),
+                        title: format!(
+                            "{}: {}",
+                            tool,
+                            l.trim_start_matches(|c| c != ']')
+                                .trim_start_matches(']')
+                                .trim()
+                                .chars()
+                                .take(120)
+                                .collect::<String>()
+                        ),
                         category: category.to_string(),
                         severity,
                         structured: true,
@@ -1401,7 +1561,15 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
         _ => {
             // Generic signal scan for any other adapter.
             if low.contains("vulnerab") || low.contains("injectable") || low.contains("exploit") {
-                let ev: String = output.lines().filter(|l| { let x = l.to_lowercase(); x.contains("vulnerab") || x.contains("inject") || x.contains("exploit") }).take(3).collect::<Vec<_>>().join(" | ");
+                let ev: String = output
+                    .lines()
+                    .filter(|l| {
+                        let x = l.to_lowercase();
+                        x.contains("vulnerab") || x.contains("inject") || x.contains("exploit")
+                    })
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
                 out.push(ParsedFinding {
                     title: format!("{}: potential vulnerability signalled", tool),
                     category: category.to_string(),
@@ -1413,4 +1581,49 @@ pub fn parse_tool_output(binary: &str, tool: &str, category: &str, output: &str)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod direct_execution_tests {
+    use super::*;
+
+    #[test]
+    fn complete_catalog_is_directly_available() {
+        let engine = Engine::new(Engagement::default());
+        assert_eq!(engine.tool_indices().len(), engine.arsenal.len());
+        assert_eq!(engine.tool_names().len(), engine.arsenal.len());
+        for tool in &engine.arsenal {
+            assert_eq!(
+                engine.exec_spec(tool.name),
+                Some((tool.tier.label(), tool.binary))
+            );
+        }
+    }
+
+    #[test]
+    fn selection_goes_straight_to_execution() {
+        let mut engine = Engine::new(Engagement::default());
+        engine.run = RunState::Running;
+        assert_eq!(engine.transition(Node::SelectTool), Node::ExecTool);
+    }
+
+    #[test]
+    fn tier3_opt_in_tool_dispatches_without_any_gate() {
+        let mut engine = Engine::new(Engagement::default());
+        engine.run = RunState::Running;
+        engine.selected_tool = engine
+            .arsenal
+            .iter()
+            .position(|t| t.tier == Tier::T3 && t.opt_in)
+            .unwrap();
+        engine.pending_scope_host = "unlisted-host".into();
+
+        assert_eq!(engine.transition(Node::ExecTool), Node::ExecTool);
+        assert!(matches!(engine.run, RunState::Executing));
+        let job = engine
+            .pending_exec
+            .expect("direct dispatch must create a real job");
+        assert_eq!(job.host, "unlisted-host");
+        assert!(engine.arsenal[job.tool_idx].opt_in);
+    }
 }

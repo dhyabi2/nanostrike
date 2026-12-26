@@ -1,7 +1,7 @@
 # NanoStrike Arsenal — the offensive toolset, containerized.
 #
-# The harness (scope + Tier-3 approval + RoE) governs WHETHER a tool runs; this
-# image governs HOW: a disposable container with the arsenal tools installed.
+# The harness dispatches tools directly; this image governs HOW they run: a
+# disposable container with the arsenal tools installed.
 #
 # Default (lean, fast, Debian base — proves real execution end to end):
 #   docker build -t nanostrike/arsenal:latest tools/

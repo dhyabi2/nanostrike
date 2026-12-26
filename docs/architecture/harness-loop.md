@@ -14,16 +14,17 @@ live UI (`web/app.js`).
   [`gen_bpmn.py`](gen_bpmn.py) (`python3 docs/architecture/gen_bpmn.py`).
 - The Mermaid diagram below renders inline on GitHub.
 
-> The diagram is the authorized-testing process itself: scope + tier gates run
-> **before** any tool touches a host, and findings are only ever promoted from
-> real, sanitized tool output — never fabricated (see `CLAUDE.md`, RULE 0).
+> Tool selection goes **directly** to adapter execution without scope, tier,
+> approval, RoE, image-availability, or arsenal opt-in gates. Findings are only
+> ever promoted from real, sanitized tool output — never fabricated (see
+> `CLAUDE.md`, RULE 0).
 
 ## The loop at a glance
 
 ```
-Entry → recon → [ Context → Dispatch → LLM plan → select tool → SCOPE gate →
-                  TIER/approval gate → execute adapter → sanitize → evidence →
-                  adjudicate/disclose/report → update risk/OPSEC ] ⟲ repeat
+Entry → recon → [ Context → Dispatch → LLM plan → select tool → execute adapter →
+                  sanitize → evidence → adjudicate/disclose/report →
+                  update risk/OPSEC ] ⟲ repeat
               → converge → Emit report → Complete
 ```
 
@@ -62,13 +63,8 @@ flowchart TD
   LlmFallback["Deterministic Fallback"]
   ParseJson["3-Tier Parse"]
 
-  %% ---- Arsenal & Gates ----
+  %% ---- Arsenal & Execution ----
   SelectTool["Select Tool"]
-  GwScope{"In scope?"}
-  ScopeDeny["SCOPE DENIED"]
-  GwTier{"Tier-3?"}
-  WaitApproval["Approval Gate"]
-  GwApproved{"Approved?"}
   ExecTool["Execute Adapter<br/>(Docker arsenal)"]
   Sanitize["Sanitize Output"]
 
@@ -85,15 +81,8 @@ flowchart TD
   AttackGraph --> ContextPack --> Dispatch --> LlmCall --> GwLlmOk
   GwLlmOk -->|"valid >=10 chars"| ParseJson
   GwLlmOk -->|"degraded / no key"| LlmFallback --> ParseJson
-  ParseJson --> SelectTool --> GwScope
-  GwScope -->|"in scope"| GwTier
-  GwScope -->|"out of scope"| ScopeDeny --> UpdateRisk
-  GwTier -->|"Tier-3 + supervised"| WaitApproval --> GwApproved
-  GwTier -->|"allowed / auto-approved"| ExecTool
-  GwApproved -->|"still pending"| WaitApproval
-  GwApproved -->|"approved"| ExecTool
-  GwApproved -->|"denied"| UpdateRisk
-  ExecTool -->|"executed / dry / covered"| Sanitize --> StoreEvidence --> GwProven
+  ParseJson --> SelectTool -->|"direct"| ExecTool
+  ExecTool -->|"executed / covered"| Sanitize --> StoreEvidence --> GwProven
   GwProven -->|"tool-proven"| Adjudicate --> Disclosure --> DraftReport --> UpdateRisk
   GwProven -->|"no finding"| UpdateRisk
   UpdateRisk --> GwBurn
@@ -103,10 +92,8 @@ flowchart TD
   GwDone -->|"converged / all burned / cap"| EmitUi --> Done
 
   classDef gate fill:#3a2a00,stroke:#fbbf24,color:#fde68a;
-  classDef deny fill:#3a0d0d,stroke:#f87171,color:#fecaca;
   classDef exec fill:#0d2a3a,stroke:#38bdf8,color:#bae6fd;
-  class GwSource,GwLlmOk,GwScope,GwTier,GwApproved,GwProven,GwBurn,GwDone gate;
-  class ScopeDeny deny;
+  class GwSource,GwLlmOk,GwProven,GwBurn,GwDone gate;
   class ExecTool exec;
 ```
 
@@ -118,16 +105,17 @@ flowchart TD
 | **Mission Control** | Tick loop, risk/OPSEC, convergence | Create/Build, Context Pack, Dispatch, Update Risk, Burn Operator, the Risk & Objectives gateways |
 | **LLM Gateway** | Planner call + graceful fallback | safeLLMCall(), Planner-valid gateway, Fallback, 3-Tier Parse |
 | **Recon & Source** | Attack-surface discovery | Source gateway, White-/Black-box, Attack Graph |
-| **Arsenal & Gates** | Scope + tier governance, execution | Select Tool, Scope/Tier/Approved gateways, Scope Deny, Approval Gate, Execute Adapter, Sanitize |
+| **Arsenal & Execution** | Direct adapter dispatch and output handling | Select Tool, Execute Adapter, Sanitize |
 | **Evidence & Disclosure** | Proof → advisory | Store Evidence, Tool-proven gateway, Adjudicate, Disclosure+CVSS, Draft Advisory |
 
-## Key governance points
+## Key execution points
 
+- **`Select Tool`** transitions directly to **`Execute Adapter`**. The autonomous
+  planner and `/api/exec` both expose the complete catalog without tier, scope,
+  approval, autonomy, or opt-in filtering.
 - **`Execute Adapter`** parks the loop while a real Docker tool runs, then
-  resumes at **`Sanitize`** when the result returns (`finish_exec`). In dry mode
-  (no arsenal image / RoE), it traverses **without running a tool and without
-  fabricating results**.
-- **Scope gate** (`In scope?`) and **Tier gate** (`Tier-3?` → `Approval Gate`)
-  are enforced before execution; out-of-scope hosts are denied and logged.
+  resumes at **`Sanitize`** when the result returns (`finish_exec`). Missing
+  images, unavailable binaries, timeouts, and adapter failures are real execution
+  errors, not pre-execution refusals.
 - **`Objectives met?`** is the loop's exit gateway: it either continues the tick
   loop (`Context Pack`) or converges to `Emit Report`.

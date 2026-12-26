@@ -127,11 +127,6 @@ input[type=range]{accent-color:var(--accent)}
 .tool .runs{margin-left:auto;font-size:10.5px;color:var(--accent)}
 .cat-head{font-size:10px;color:var(--faint);letter-spacing:.5px;margin:8px 0 2px;text-transform:uppercase}
 
-/* approvals */
-.appr{background:var(--bg);border:1px solid rgba(248,113,113,.4);border-radius:9px;padding:10px;margin-bottom:8px}
-.appr .r{display:flex;gap:8px;align-items:center;margin-bottom:4px}
-.appr .acts{display:flex;gap:8px;margin-top:8px}
-
 /* findings */
 .find{display:flex;gap:10px;align-items:stretch;background:var(--card);border:1px solid var(--stroke);
   border-radius:8px;padding:8px 10px 8px 0;margin-bottom:6px;cursor:pointer;overflow:hidden}

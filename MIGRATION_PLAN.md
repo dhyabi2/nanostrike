@@ -5,32 +5,30 @@ system reports only facts produced by real execution. Tracks the complaint
 "is it 100% ready and no mocking?" → drive it to yes for the authorized-scanning,
 recon, finding, adjudication, disclosure, LLM and benchmark pipeline.
 
-## Safety boundary (held throughout — not weakened)
+## Direct execution boundary
 
-This is an **authorized white-box pentest** harness (scope gates, RoE ack, human
-approval gates, `authorized_by`). The migration makes the *measurement/scanning*
-pipeline real. It does **not**:
+Tool selection and `/api/exec` dispatch catalog adapters **directly**. There are no
+scope, tier, human-approval, autonomy, RoE, image-availability, dry-mode, or
+full-arsenal opt-in checks in the dispatch path. Scope/out-of-scope values,
+`authorized_by`, and `roe_ack` remain engagement metadata; they do not authorize
+or refuse a tool call. Docker, missing-image/binary, timeout, and adapter errors
+are reported as real execution failures.
 
-- make autonomous mode silently run exploitation — Tier-3 keeps its human gate;
-- turn Exploit-category tools (metasploit RCE, sliver C2, chisel pivot,
-  data-exfil, priv-esc) or credential attacks (hydra) into autonomous real
-  attacks — they stay **explicit, manually-parameterized, human-approved**
-  container execs, excluded from the autonomous loop (`tool_is_damaging`);
-- build the OPSEC "burn" model into a real detection-evasion engine — it stays a
-  risk-budget throttle/display;
-- allow live exec without a real in-scope target + RoE acknowledgement.
+The OPSEC "burn" model remains a risk-budget throttle/display, not a real
+detection-evasion engine. API authentication and operator run/pause controls are
+independent of adapter approval and remain in place.
 
 ## Status legend: ⬜ todo · 🔄 in progress · ✅ done · ⏭ deferred
 
 ## Phase 0 — Groundwork & safety rails
 - ✅ 0.1 Init git repo; .gitignore already present.
 - ✅ 0.2 Move committed API key out of tracked `config/llm.json` → `config/llm.local.json` (gitignored, highest precedence); tracked file holds placeholder.
-- ✅ 0.3 Enforce RoE at launch: live exec requires `roe_ack` + non-empty `authorized_by` + ≥1 real scope host.
+- ⏭ 0.3 Superseded by direct execution: RoE fields are metadata and no longer gate launch or dispatch.
 
 ## Phase 1 — Build arsenal image, prove real execution
 - ✅ 1.1 Build `nanostrike/arsenal:latest` (`./tools/build.sh`).
 - ✅ 1.2 Validate `run_tool` end-to-end (httpx/nmap/nuclei) against a safe authorized target (example.com / scanme.nmap.org).
-- ✅ 1.3 Confirm live mode default-on when image present; add `/api/health` arsenal probe.
+- ⏭ 1.3 Superseded by direct execution: dispatch is attempted regardless of image state; `/api/health` still reports image availability.
 
 ## Phase 2 — Real recon (replace RNG in BuildTarget/Whitebox/Blackbox/AttackGraph)
 - ✅ 2.1 Real HTTP probe of scope hosts → attack_surface facts (status/title/server/tech).

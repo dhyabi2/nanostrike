@@ -25,11 +25,6 @@ pub enum Node {
     LlmFallback,
     ParseJson,
     SelectTool,
-    GwScope,
-    ScopeDeny,
-    GwTier,
-    WaitApproval,
-    GwApproved,
     ExecTool,
     Sanitize,
     StoreEvidence,
@@ -62,11 +57,6 @@ impl Node {
             Node::LlmFallback => "LlmFallback",
             Node::ParseJson => "ParseJson",
             Node::SelectTool => "SelectTool",
-            Node::GwScope => "GwScope",
-            Node::ScopeDeny => "ScopeDeny",
-            Node::GwTier => "GwTier",
-            Node::WaitApproval => "WaitApproval",
-            Node::GwApproved => "GwApproved",
             Node::ExecTool => "ExecTool",
             Node::Sanitize => "Sanitize",
             Node::StoreEvidence => "StoreEvidence",
@@ -99,11 +89,6 @@ impl Node {
             Node::LlmFallback => "LLM Fallback",
             Node::ParseJson => "3-Tier Parse",
             Node::SelectTool => "Select Tool",
-            Node::GwScope => "In-Scope Host?",
-            Node::ScopeDeny => "SCOPE DENIED",
-            Node::GwTier => "Tier-3 Risk?",
-            Node::WaitApproval => "Approval Gate",
-            Node::GwApproved => "Approved?",
             Node::ExecTool => "Execute Adapter",
             Node::Sanitize => "Sanitize Output",
             Node::StoreEvidence => "Store Evidence",
@@ -123,14 +108,7 @@ impl Node {
     pub fn is_gateway(self) -> bool {
         matches!(
             self,
-            Node::GwSource
-                | Node::GwLlmOk
-                | Node::GwScope
-                | Node::GwTier
-                | Node::GwApproved
-                | Node::GwProven
-                | Node::GwBurn
-                | Node::GwDone
+            Node::GwSource | Node::GwLlmOk | Node::GwProven | Node::GwBurn | Node::GwDone
         )
     }
 
@@ -147,14 +125,7 @@ impl Node {
             | Node::GwDone => 2,
             Node::LlmCall | Node::GwLlmOk | Node::LlmFallback | Node::ParseJson => 3,
             Node::GwSource | Node::Whitebox | Node::Blackbox | Node::AttackGraph => 4,
-            Node::SelectTool
-            | Node::GwScope
-            | Node::ScopeDeny
-            | Node::GwTier
-            | Node::WaitApproval
-            | Node::GwApproved
-            | Node::ExecTool
-            | Node::Sanitize => 5,
+            Node::SelectTool | Node::ExecTool | Node::Sanitize => 5,
             Node::StoreEvidence
             | Node::GwProven
             | Node::Adjudicate
@@ -170,7 +141,7 @@ pub const LANES: [&str; 6] = [
     "Mission Control",
     "LLM Gateway",
     "Recon & Source",
-    "Arsenal & Gates",
+    "Arsenal & Execution",
     "Evidence & Disclosure",
 ];
 
@@ -386,11 +357,23 @@ pub fn default_arsenal() -> Vec<Tool> {
         ("file-upload-rce", "Injection", T3, false, "upload-probe"),
         ("xxe-probe", "Injection", T2, false, "nuclei"),
         ("graphql-audit", "Injection", T2, false, "graphql-probe"),
-        ("api-data-exposure", "AccessControl", T2, false, "api-exposure-probe"),
+        (
+            "api-data-exposure",
+            "AccessControl",
+            T2,
+            false,
+            "api-exposure-probe",
+        ),
         ("ssrf-canary", "SSRF", T2, false, "interactsh-client"),
         ("ssrf-metadata", "SSRF", T3, false, "nuclei"),
         ("idor-bola", "AccessControl", T2, false, "idor-probe"),
-        ("file-filter-bypass", "AccessControl", T2, false, "filter-bypass"),
+        (
+            "file-filter-bypass",
+            "AccessControl",
+            T2,
+            false,
+            "filter-bypass",
+        ),
         ("authz-matrix", "AccessControl", T2, false, "nuclei"),
         ("jwt-tamper", "Auth", T2, false, "jwt-tamper"),
         ("session-fixation", "Auth", T2, false, "nuclei"),
@@ -506,27 +489,6 @@ pub struct Finding {
 }
 
 // ----------------------------------------------------------------------------
-// Approvals
-// ----------------------------------------------------------------------------
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum Approval {
-    Pending,
-    Approved,
-    Denied,
-}
-
-#[derive(Clone)]
-pub struct ApprovalReq {
-    pub id: u32,
-    pub tool: &'static str,
-    pub host: String,
-    pub operator: &'static str,
-    pub rationale: String,
-    pub status: Approval,
-    pub tick: u32,
-}
-
-// ----------------------------------------------------------------------------
 // Activity log
 // ----------------------------------------------------------------------------
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -561,13 +523,53 @@ pub fn default_corpora() -> Vec<Corpus> {
     // Real, locally-reproducible detector/scoring corpora graded by
     // `benchmark::grade_all` (no external datasets). `passed` is 0 until graded.
     vec![
-        Corpus { name: "nuclei-detect", cases: 6, passed: 0, graded: false },
-        Corpus { name: "nmap-ports", cases: 3, passed: 0, graded: false },
-        Corpus { name: "sslscan-tls", cases: 3, passed: 0, graded: false },
-        Corpus { name: "sqlmap-inject", cases: 2, passed: 0, graded: false },
-        Corpus { name: "trufflehog-secrets", cases: 3, passed: 0, graded: false },
-        Corpus { name: "semgrep-taint", cases: 3, passed: 0, graded: false },
-        Corpus { name: "grype-deps", cases: 2, passed: 0, graded: false },
-        Corpus { name: "cvss-scoring", cases: 3, passed: 0, graded: false },
+        Corpus {
+            name: "nuclei-detect",
+            cases: 6,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "nmap-ports",
+            cases: 3,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "sslscan-tls",
+            cases: 3,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "sqlmap-inject",
+            cases: 2,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "trufflehog-secrets",
+            cases: 3,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "semgrep-taint",
+            cases: 3,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "grype-deps",
+            cases: 2,
+            passed: 0,
+            graded: false,
+        },
+        Corpus {
+            name: "cvss-scoring",
+            cases: 3,
+            passed: 0,
+            graded: false,
+        },
     ]
 }

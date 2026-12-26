@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generic malicious-file-upload probe (Tier-3 / aggressive: it writes a file to
-the target, so the harness gates it behind operator approval).
+the target and is dispatched directly).
 
 Finds every multipart upload form on the given pages, uploads a benign marker
 payload under a set of dangerous extensions, then tries to locate the stored

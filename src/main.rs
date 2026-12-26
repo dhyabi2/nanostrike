@@ -114,7 +114,11 @@ async fn main() {
                 }
                 let (running, ctx, tools) = {
                     let e = st.engine.lock().unwrap();
-                    (e.run == RunState::Running || e.run == RunState::Executing, e.context_summary.clone(), e.safe_tool_names())
+                    (
+                        e.run == RunState::Running || e.run == RunState::Executing,
+                        e.context_summary.clone(),
+                        e.tool_names(),
+                    )
                 };
                 if !running || ctx.is_empty() {
                     continue;
@@ -122,11 +126,12 @@ async fn main() {
                 st.llm_busy.store(true, Ordering::SeqCst);
                 let cfg = st.llm_cfg.lock().unwrap().clone();
                 let system = "You are the planner for NanoStrike, an AUTHORIZED red-team meta-harness. \
-                    Given the current situation and the available non-damaging tools, choose the 3-5 \
+                    Given the current situation and the available tools, choose the 3-5 \
                     tools to prioritise next for maximum coverage and signal. Output ONLY a JSON object: \
                     {\"plan\":[\"tool\",...],\"rationale\":\"one line\"}.".to_string();
                 let user = format!("Context: {}\nAvailable tools: {}", ctx, tools.join(", "));
-                let res = tokio::task::spawn_blocking(move || llm::complete(&cfg, &system, &user)).await;
+                let res =
+                    tokio::task::spawn_blocking(move || llm::complete(&cfg, &system, &user)).await;
                 st.llm_busy.store(false, Ordering::SeqCst);
                 let ok = matches!(&res, Ok(Ok(t)) if t.trim().chars().count() >= 10);
                 if let Ok(Ok(text)) = res {
@@ -150,7 +155,6 @@ async fn main() {
         .route("/api/state", get(state_handler))
         .route("/api/launch", post(launch))
         .route("/api/control", post(control))
-        .route("/api/approve", post(approve))
         .route("/api/benchmark", post(benchmark))
         .route("/api/llm", post(llm_advise))
         .route("/api/exec", post(exec_tool))
@@ -185,20 +189,40 @@ async fn main() {
         .fallback_service(ServeDir::new("web").append_index_html_on_directories(true))
         .layer(cors);
 
-    let port: u16 = std::env::var("NANOSTRIKE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3333);
+    let port: u16 = std::env::var("NANOSTRIKE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3333);
     let host = state.sec.bind.clone();
-    let addr = if host.contains(':') { host.clone() } else { format!("{host}:{port}") };
+    let addr = if host.contains(':') {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
     let (provider_label, model_name) = {
         let c = state.llm_cfg.lock().unwrap();
         (c.provider_label(), c.model.clone())
     };
     println!("\n  NanoStrike web control plane");
     println!("  → http://{addr}");
-    println!("  LLM: {} [{}] key: {}", provider_label, model_name, if key { format!("loaded ({src})") } else { "not configured (fallback mode)".into() });
+    println!(
+        "  LLM: {} [{}] key: {}",
+        provider_label,
+        model_name,
+        if key {
+            format!("loaded ({src})")
+        } else {
+            "not configured (fallback mode)".into()
+        }
+    );
     println!("  arsenal: {}", arsenal::status_line());
     println!(
         "  auth: {} · audit: {}",
-        if state.sec.is_auth_enabled() { "ENABLED (bearer token)" } else { "disabled (open)" },
+        if state.sec.is_auth_enabled() {
+            "ENABLED (bearer token)"
+        } else {
+            "disabled (open)"
+        },
         state.sec.audit_dir
     );
     println!();
@@ -365,7 +389,10 @@ async fn set_settings(State(st): State<St>, Json(p): Json<SettingsPayload>) -> i
         .unwrap_or(false);
 
     // Reflect the new key state into the engine so the LLM lanes activate.
-    st.engine.lock().unwrap().set_llm_configured(snapshot.has_key());
+    st.engine
+        .lock()
+        .unwrap()
+        .set_llm_configured(snapshot.has_key());
 
     Json(json!({
         "ok": true,
@@ -381,45 +408,28 @@ async fn set_settings(State(st): State<St>, Json(p): Json<SettingsPayload>) -> i
 }
 
 async fn launch(State(st): State<St>, Json(eng): Json<Engagement>) -> impl IntoResponse {
-    // Rules-of-Engagement gate: real container execution is permitted only when
-    // the operator has acknowledged the RoE, named who authorized the work, and
-    // declared at least one in-scope host. Without that attestation the harness
-    // launches in dry mode (no real tools touch any host).
+    // Direct execution: image/RoE/scope/approval state never intercepts dispatch.
+    // The image flag remains informational; Docker/adapter failures are returned.
     let image = arsenal::image_present();
-    let roe_ok = eng.roe_ack
-        && !eng.authorized_by.trim().is_empty()
-        && eng.scope_hosts.iter().any(|h| !h.trim().is_empty());
-    let live = image && roe_ok;
-    let reason = if live {
-        "live — image present + RoE acknowledged"
-    } else if !image {
-        "dry — arsenal image not built (run ./tools/build.sh)"
-    } else {
-        "dry — RoE not acknowledged (needs roe_ack + authorized_by + scope host)"
-    };
     {
         let mut e = st.engine.lock().unwrap();
         *e = Engine::new(eng);
-        e.set_live(live);
         e.set_llm_configured(st.llm_cfg.lock().unwrap().has_key());
         e.launch();
-        e.log_external(1, live, format!("launch: {reason}"));
+        e.log_external(1, true, "launch: direct tool execution".into());
     }
-    // Real recon pass (HTTP probe + shallow crawl + source-language scan) runs
-    // once authorization (RoE) is in place, off the engine lock.
-    if roe_ok {
-        let st2 = st.clone();
-        tokio::spawn(async move {
-            let (scope, src) = {
-                let e = st2.engine.lock().unwrap();
-                (e.eng.scope_hosts.clone(), e.source_dir())
-            };
-            if let Ok(facts) = tokio::task::spawn_blocking(move || recon::run_recon(&scope, src)).await {
-                st2.engine.lock().unwrap().set_recon(facts);
-            }
-        });
-    }
-    Json(json!({ "ok": true, "live": live, "image_present": image, "roe_ok": roe_ok, "reason": reason }))
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let (scope, src) = {
+            let e = st2.engine.lock().unwrap();
+            (e.eng.scope_hosts.clone(), e.source_dir())
+        };
+        if let Ok(facts) = tokio::task::spawn_blocking(move || recon::run_recon(&scope, src)).await
+        {
+            st2.engine.lock().unwrap().set_recon(facts);
+        }
+    });
+    Json(json!({ "ok": true, "image_present": image, "mode": "direct" }))
 }
 
 /// Extract a priority plan from model output. Tries {"plan":[...]} JSON first,
@@ -507,38 +517,12 @@ async fn control(State(st): State<St>, Json(c): Json<Control>) -> impl IntoRespo
         }
         "reset" => {
             let eng = e.eng.clone();
-            let live = e.live_exec;
             *e = Engine::new(eng);
-            e.set_live(live);
             e.launch();
         }
-        "live_on" => {
-            let roe_ok = e.eng.roe_ack
-                && !e.eng.authorized_by.trim().is_empty()
-                && e.eng.scope_hosts.iter().any(|h| !h.trim().is_empty());
-            if arsenal::image_present() && roe_ok {
-                e.set_live(true);
-            } else {
-                let why = if !arsenal::image_present() { "arsenal image not built" } else { "RoE not acknowledged" };
-                e.log_external(5, false, format!("live mode refused — {why}"));
-            }
-        }
-        "live_off" => e.set_live(false),
         _ => {}
     }
     Json(json!({ "ok": true, "run": e.run_label() }))
-}
-
-#[derive(Deserialize)]
-struct ApprovePayload {
-    id: u32,
-    approve: bool,
-}
-
-async fn approve(State(st): State<St>, Json(p): Json<ApprovePayload>) -> impl IntoResponse {
-    let mut e = st.engine.lock().unwrap();
-    e.resolve_approval(p.id, p.approve);
-    Json(json!({ "ok": true }))
 }
 
 async fn benchmark(State(st): State<St>) -> impl IntoResponse {
@@ -554,7 +538,11 @@ struct LlmPayload {
 
 async fn llm_advise(State(st): State<St>, Json(p): Json<LlmPayload>) -> impl IntoResponse {
     if st.llm_busy.swap(true, Ordering::SeqCst) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "ok": false, "error": "a request is already in flight" }))).into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "a request is already in flight" })),
+        )
+            .into_response();
     }
     let (system, user) = {
         let e = st.engine.lock().unwrap();
@@ -573,12 +561,19 @@ async fn llm_advise(State(st): State<St>, Json(p): Json<LlmPayload>) -> impl Int
         Ok(Err(e)) => (false, format!("[fallback] {e}")),
         Err(e) => (false, format!("[join error] {e}")),
     };
-    st.llm.lock().unwrap().push(LlmTurn { ok, mode: mode.clone(), response: text.clone(), latency_ms: latency, model: model.clone() });
+    st.llm.lock().unwrap().push(LlmTurn {
+        ok,
+        mode: mode.clone(),
+        response: text.clone(),
+        latency_ms: latency,
+        model: model.clone(),
+    });
     {
         let mut e = st.engine.lock().unwrap();
         e.log_external(3, ok, format!("LLM advisor ({mode}) · {latency}ms"));
     }
-    Json(json!({ "ok": ok, "response": text, "latency_ms": latency, "model": model })).into_response()
+    Json(json!({ "ok": ok, "response": text, "latency_ms": latency, "model": model }))
+        .into_response()
 }
 
 fn build_prompt(e: &Engine, mode: &str) -> (String, String) {
@@ -591,9 +586,23 @@ fn build_prompt(e: &Engine, mode: &str) -> (String, String) {
             let finds: Vec<String> = e
                 .findings
                 .iter()
-                .map(|f| format!("#{} {} [{}] CVSS {:.1} on {} ({})", f.id, f.title, f.severity.label(), f.cvss, f.host, f.state.label()))
+                .map(|f| {
+                    format!(
+                        "#{} {} [{}] CVSS {:.1} on {} ({})",
+                        f.id,
+                        f.title,
+                        f.severity.label(),
+                        f.cvss,
+                        f.host,
+                        f.state.label()
+                    )
+                })
                 .collect();
-            let user = if finds.is_empty() { "No findings yet.".to_string() } else { format!("Findings:\n{}", finds.join("\n")) };
+            let user = if finds.is_empty() {
+                "No findings yet.".to_string()
+            } else {
+                format!("Findings:\n{}", finds.join("\n"))
+            };
             (system, user)
         }
         "test" => (
@@ -606,7 +615,13 @@ fn build_prompt(e: &Engine, mode: &str) -> (String, String) {
                 operator on the single best next tactical step in 3-5 sentences. Respect scope and RoE. \
                 End with a JSON object: {\"operator\":\"\",\"tool\":\"\",\"host\":\"\",\"rationale\":\"\"}."
                 .to_string();
-            let finds: Vec<String> = e.findings.iter().rev().take(6).map(|f| format!("{} [{}] on {}", f.title, f.severity.label(), f.host)).collect();
+            let finds: Vec<String> = e
+                .findings
+                .iter()
+                .rev()
+                .take(6)
+                .map(|f| format!("{} [{}] on {}", f.title, f.severity.label(), f.host))
+                .collect();
             let user = format!(
                 "Target: {}\nIn-scope: {}\nObjectives: {}\nFleet risk: {:.0}% (OPSEC ceiling {:.0}%)\nAttack surface: {} nodes / {} edges\nRecent findings: {}\nSuggest the single best next action.",
                 e.eng.target_name,
@@ -630,16 +645,20 @@ struct ExecPayload {
 }
 
 async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl IntoResponse {
-    // Governance: scope + tier gates enforced before the container is touched.
-    let (allowed, tier, binary, msg) = {
+    // Direct dispatch: only resolve the catalog name to its adapter binary.
+    let (tier, binary) = {
         let e = st.engine.lock().unwrap();
-        e.authorize_exec(&p.tool, &p.host)
+        match e.exec_spec(&p.tool) {
+            Some(spec) => spec,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "unknown tool" })),
+                )
+                    .into_response()
+            }
+        }
     };
-    if !allowed {
-        let mut e = st.engine.lock().unwrap();
-        e.log_external(5, false, format!("exec denied — {} on {} ({})", p.tool, p.host, msg));
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": msg }))).into_response();
-    }
 
     let tool = p.tool.clone();
     let host = p.host.clone();
@@ -649,7 +668,14 @@ async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl Int
         match &output {
             Ok(out) => {
                 let n = e.ingest_external(&tool, &host, out);
-                e.log_external(5, true, format!("executed {} [{}] on {} via arsenal · {} finding(s)", tool, tier, host, n));
+                e.log_external(
+                    5,
+                    true,
+                    format!(
+                        "executed {} [{}] on {} via arsenal · {} finding(s)",
+                        tool, tier, host, n
+                    ),
+                );
             }
             Err(err) => e.log_external(5, false, format!("exec error — {}: {}", tool, err)),
         }

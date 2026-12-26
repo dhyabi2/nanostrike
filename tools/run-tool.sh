@@ -2,7 +2,7 @@
 # NanoStrike arsenal adapter entrypoint.
 #   run-tool <binary> <adapter-name> <host>
 # Maps an arsenal adapter to a concrete tool invocation with low-noise defaults.
-# Scope / tier / approval are already enforced by the harness before we run.
+# The harness dispatches the selected adapter directly to this entrypoint.
 set -uo pipefail
 
 BIN="${1:-}"; ADAPTER="${2:-}"; HOST="${3:-}"

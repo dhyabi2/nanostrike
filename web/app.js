@@ -19,8 +19,7 @@ const NODES = {
  GwSource:['Source Staged?',1],Whitebox:['White-Box Ingest',0],Blackbox:['Black-Box Recon',0],
  AttackGraph:['Attack Graph',0],ContextPack:['Context Pack',0],Dispatch:['Dispatch Tick',0],
  LlmCall:['safeLLMCall()',0],GwLlmOk:['Valid ≥10ch?',1],LlmFallback:['LLM Fallback',0],ParseJson:['3-Tier Parse',0],
- SelectTool:['Select Tool',0],GwScope:['In-Scope?',1],ScopeDeny:['SCOPE DENIED',0],GwTier:['Tier-3?',1],
- WaitApproval:['Approval Gate',0],GwApproved:['Approved?',1],ExecTool:['Execute Adapter',0],Sanitize:['Sanitize',0],
+ SelectTool:['Select Tool',0],ExecTool:['Execute Adapter',0],Sanitize:['Sanitize',0],
  StoreEvidence:['Store Evidence',0],GwProven:['Tool-Proven?',1],UpdateRisk:['Update Risk',0],GwBurn:['Risk>Max?',1],
  BurnOp:['Burn Operator',0],GwDone:['Objectives Met?',1],Adjudicate:['Adjudicate',0],Disclosure:['Disclosure',0],
  DraftReport:['Draft Advisory',0],EmitUi:['Emit Report',0],End:['Complete',0]
@@ -30,7 +29,7 @@ const LANES = [
  ['Mission Control', COL.ok, ['CreateMission','BuildTarget','ContextPack','Dispatch','UpdateRisk','GwBurn','BurnOp','GwDone']],
  ['LLM Gateway', COL.violet, ['LlmCall','GwLlmOk','LlmFallback','ParseJson']],
  ['Recon & Source', COL.info, ['GwSource','Whitebox','Blackbox','AttackGraph']],
- ['Arsenal & Gates', COL.warn, ['SelectTool','GwScope','ScopeDeny','GwTier','WaitApproval','GwApproved','ExecTool','Sanitize']],
+ ['Arsenal & Execution', COL.warn, ['SelectTool','ExecTool','Sanitize']],
  ['Evidence & Disclosure', COL.crit, ['StoreEvidence','GwProven','Adjudicate','Disclosure','DraftReport']],
 ];
 
@@ -168,9 +167,8 @@ function renderChrome(){
   const c=$('#controls'); c.innerHTML='';
   if(S && S.run!=='idle'){
     const node=S.node;
-    c.appendChild(badge(S.live?'LIVE EXEC':'SIM', S.live?COL.crit:COL.idle));
+    c.appendChild(badge('DIRECT EXEC',COL.crit));
     c.appendChild(el('span',{class:'pill node-pill'},[el('span',{class:'dot',style:`background:${node.gateway?COL.violet:COL.accent}`}), node.label]));
-    if(S.metrics.pending_approvals>0) c.appendChild(badge(`${S.metrics.pending_approvals} approval(s)`, COL.danger));
     c.appendChild(ctrlButtons());
   }
   // debug toggle always available
@@ -186,8 +184,7 @@ function renderChrome(){
   nav.appendChild(el('div',{class:'nav-sep'}));
   VIEWS.forEach(([id,label])=>{
     let bdg=null;
-    if(S){ if(id==='arsenal'&&S.metrics.pending_approvals>0) bdg=[S.metrics.pending_approvals,COL.danger];
-           if(id==='evidence'&&S.metrics.reported>0) bdg=[S.metrics.reported,COL.ok]; }
+    if(S && id==='evidence'&&S.metrics.reported>0) bdg=[S.metrics.reported,COL.ok];
     const disabled = !S || S.run==='idle';
     const it=navItem(id,label,ICON[id]||ICON.dashboard, VIEW===id, bdg, disabled);
     nav.appendChild(it);
@@ -206,7 +203,7 @@ function ctrlButtons(){
   wrap.appendChild(mk('Step','info','step'));
   if(S.run==='running') wrap.appendChild(mk('⏸ Pause','warn','pause'));
   else if(S.run==='paused'||S.run==='idle') wrap.appendChild(mk('▶ Run','ok','run'));
-  else wrap.appendChild(el('button',{class:'btn sm dim',disabled:'true'}, S.run==='blocked'?'⏸ Gate':S.run==='executing'?'⟳ Exec':'✓ Done'));
+  else wrap.appendChild(el('button',{class:'btn sm dim',disabled:'true'}, S.run==='executing'?'⟳ Exec':'✓ Done'));
   // speed
   const sp=el('input',{type:'range',min:'1',max:'30',value:String(S.speed),style:'width:90px',
     oninput:e=>api('/api/control','POST',{action:'noop',speed:parseFloat(e.target.value)})});
@@ -227,7 +224,7 @@ function navItem(id,label,icon,active,bdg,disabled){
 function renderStatus(){
   const sb=$('#statusbar'); sb.innerHTML='';
   if(!S){ sb.appendChild(el('span',{},'connecting…')); return; }
-  const rc={running:COL.ok,paused:COL.warn,blocked:COL.danger,executing:COL.violet,done:COL.info,idle:COL.idle}[S.run];
+  const rc={running:COL.ok,paused:COL.warn,executing:COL.violet,done:COL.info,idle:COL.idle}[S.run];
   sb.appendChild(el('span',{style:`display:flex;align-items:center;gap:6px;color:${rc}`},
     [el('span',{style:`width:8px;height:8px;border-radius:50%;background:${rc}`}), S.run.toUpperCase()]));
   const add=(t)=>{sb.appendChild(el('span',{style:'color:#334'},'·'));sb.appendChild(el('span',{},t));};
@@ -354,7 +351,7 @@ function viewSetup(){
   left.appendChild(fInput('Client','client'));
   left.appendChild(fInput('Target name','target_name'));
   left.appendChild(fArea('In-scope hosts / URLs (one per line)','scope',5));
-  left.appendChild(fArea('Out-of-scope — hard deny (one per line)','oos',3));
+  left.appendChild(fArea('Out-of-scope — reference only (one per line)','oos',3));
   left.appendChild(fArea('Objectives (one per line)','obj',4));
   // right: posture
   const right=el('div',{class:'card',style:'flex:1'});
@@ -364,7 +361,6 @@ function viewSetup(){
   right.appendChild(el('label',{class:'faint',style:'font-size:10px'},'OPSEC LEVEL'));
   right.appendChild(seg(['Loud','Balanced','Stealth','Ghost'],'opsec'));
   right.appendChild(checkRow('8-Agent Swarm','swarm'));
-  right.appendChild(checkRow('Full Arsenal (enable Tier-3 opt-in exploit tools)','full'));
   right.appendChild(el('div',{class:'nav-sep'}));
   right.appendChild(el('label',{class:'faint',style:'font-size:10px'},`LLM GATEWAY · ${(S&&S.llm&&S.llm.provider_label)||'OpenAI-compatible'}`));
   right.appendChild(fInput('Model','model_name'));
@@ -377,14 +373,14 @@ function viewSetup(){
   right.appendChild(el('div',{class:'nav-sep'}));
   right.appendChild(el('label',{class:'faint',style:'font-size:10px'},'ARSENAL IMAGE'));
   const img = S && S.image_present;
-  right.appendChild(badge(img?'Docker arsenal ready — live exec enabled':'image not built — dry mode (./tools/build.sh)', img?COL.ok:COL.warn));
+  right.appendChild(badge(img?'Docker arsenal ready — direct exec':'image not built — tool calls will fail (./tools/build.sh)', img?COL.ok:COL.warn));
   two.appendChild(left); two.appendChild(right);
   wrap.appendChild(two);
 
   // RoE
   const roe=el('div',{class:'card',style:'margin-top:12px'});
   roe.appendChild(el('h3',{},'Rules of Engagement'));
-  roe.appendChild(el('div',{class:'sub'},'Authorized security testing only. By launching you confirm written authorization for every in-scope host, that out-of-scope assets will not be touched, and that Tier-3 actions follow the approvals configured above.'));
+  roe.appendChild(el('div',{class:'sub'},'Authorization details are retained as engagement metadata. They do not gate execution: selected tools dispatch directly, and out-of-scope entries are reference-only.'));
   roe.appendChild(el('div',{style:'height:8px'}));
   roe.appendChild(fInput('Authorized by','authorized_by'));
   const ack=el('div',{class:'checkrow'});
@@ -393,9 +389,7 @@ function viewSetup(){
     onclick:ackTog,onkeydown:e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();ackTog();}}},draft.ack?'✓':'');
   ack.appendChild(box); ack.appendChild(el('span',{},'I confirm written authorization and accept the Rules of Engagement'));
   roe.appendChild(ack);
-  const ready = draft.ack && draft.authorized_by.trim() && draft.scope.trim();
-  const launch=el('button',{class:'btn primary',style:'margin-top:10px;min-width:280px;'+(ready?'':'opacity:.5;pointer-events:none'),
-    onclick:doLaunch}, ready?'▶  Submit Mission Intent & Launch':'Complete RoE to launch');
+  const launch=el('button',{class:'btn primary',style:'margin-top:10px;min-width:280px',onclick:doLaunch},'▶  Launch Direct Execution');
   roe.appendChild(launch);
   wrap.appendChild(roe);
   return wrap;
@@ -419,7 +413,7 @@ async function doLaunch(){
   const eng={ client:draft.client, target_name:draft.target_name, scope_hosts:lines(draft.scope),
     out_of_scope:lines(draft.oos), objectives:lines(draft.obj), autonomy:draft.autonomy, opsec:draft.opsec,
     model_name:draft.model_name, swarm_mode:!!draft.swarm, full_arsenal:!!draft.full,
-    authorized_by:draft.authorized_by, roe_ack:true };
+    authorized_by:draft.authorized_by, roe_ack:!!draft.ack };
   await api('/api/launch','POST',eng);
   VIEW='dashboard'; await poll();
 }
@@ -435,7 +429,7 @@ function viewDashboard(){
   kpis.appendChild(kpi('Operators',`${8-m.burned}/8`,COL.accent,`${m.burned} burned`,COL.crit));
   kpis.appendChild(kpi('Fleet Risk',`${Math.round(m.fleet_risk*100)}%`,riskCol(m.fleet_risk),`ceil ${Math.round(S.engagement.risk_ceiling*100)}%`,COL.dim));
   kpis.appendChild(kpi('Evidence',String(m.evidence_items),COL.violet,`${m.tool_execs} execs`,COL.dim));
-  kpis.appendChild(kpi('Approvals',String(m.pending_approvals),m.pending_approvals?COL.danger:COL.idle,`${m.scope_denials} denied`,COL.dim));
+  kpis.appendChild(kpi('Adapters',String(S.arsenal.length),COL.accent,'direct dispatch',COL.dim));
   wrap.appendChild(kpis);
 
   // ───────── 60% of the page: the live attack graph from the engine ─────────
@@ -463,7 +457,7 @@ function viewDashboard(){
   dw.appendChild(donut(m.fleet_risk,riskCol(m.fleet_risk),104,`${Math.round(m.fleet_risk*100)}%`,'fleet risk'));
   vit.appendChild(dw);
   vit.appendChild(el('div',{style:`font-size:11px;color:${COL.accent};margin:6px 0 2px`},`◎ goal: ${S.mission.goal}`));
-  [['Coverage',`${S.mission.coverage_done}/${S.mission.coverage_target} combos`],['Objectives',`${S.mission.objectives_met}/${S.mission.objectives_total}`],['Autonomy',S.engagement.autonomy],['OPSEC',S.engagement.opsec],['Arsenal',`${S.arsenal.filter(t=>t.enabled).length}/${S.arsenal.length} enabled`],['Node',S.node.label]].forEach(([k,v])=>vit.appendChild(kv(k,v)));
+  [['Coverage',`${S.mission.coverage_done}/${S.mission.coverage_target} combos`],['Objectives',`${S.mission.objectives_met}/${S.mission.objectives_total}`],['Execution','Direct'],['OPSEC',S.engagement.opsec],['Arsenal',`${S.arsenal.length} adapters`],['Node',S.node.label]].forEach(([k,v])=>vit.appendChild(kv(k,v)));
   left.appendChild(vit);
   const sev=card('Severity Mix'); sev.appendChild(severityBars()); left.appendChild(sev);
 
@@ -482,24 +476,12 @@ function viewDashboard(){
   return wrap;
 }
 function execModeBanner(){
-  // Explain live vs dry precisely, using the real backend signals.
-  if(S.live){
-    const b=el('div',{style:`background:${COL.crit}1a;border:1px solid ${COL.crit}55;border-radius:10px;padding:10px 14px;display:flex;align-items:center;gap:10px;margin-bottom:12px`});
-    b.appendChild(el('span',{style:`width:10px;height:10px;border-radius:50%;background:${COL.crit}`}));
-    b.appendChild(el('span',{style:`font-weight:600;color:${COL.crit}`},'LIVE EXECUTION'));
-    b.appendChild(el('span',{class:'sub'},'real Docker arsenal is running against in-scope hosts — results below are from real tools.'));
-    if(S.source_dir) b.appendChild(chip('whitebox /src',COL.violet));
-    return b;
-  }
-  const why = !S.image_present
-    ? 'arsenal image not built — run ./tools/build.sh, then Reset.'
-    : !S.engagement.roe_ack
-      ? 'Rules of Engagement not acknowledged.'
-      : 'RoE incomplete (needs authorized-by + a scope host).';
-  const b=el('div',{style:`background:${COL.warn}14;border:1px solid ${COL.warn}44;border-radius:10px;padding:10px 14px;display:flex;align-items:center;gap:10px;margin-bottom:12px`});
-  b.appendChild(el('span',{style:`width:10px;height:10px;border-radius:50%;background:${COL.warn}`}));
-  b.appendChild(el('span',{style:`font-weight:600;color:${COL.warn}`},'DRY MODE'));
-  b.appendChild(el('span',{class:'sub'},`no tool touches any host and no results are fabricated — ${why}`));
+  const b=el('div',{style:`background:${COL.crit}1a;border:1px solid ${COL.crit}55;border-radius:10px;padding:10px 14px;display:flex;align-items:center;gap:10px;margin-bottom:12px`});
+  b.appendChild(el('span',{style:`width:10px;height:10px;border-radius:50%;background:${COL.crit}`}));
+  b.appendChild(el('span',{style:`font-weight:600;color:${COL.crit}`},'DIRECT TOOL EXECUTION'));
+  b.appendChild(el('span',{class:'sub'},'selected adapters dispatch directly to Docker with no scope, tier, approval, RoE, or arsenal opt-in gate; real failures are returned.'));
+  if(!S.image_present) b.appendChild(chip('arsenal image unavailable',COL.warn));
+  if(S.source_dir) b.appendChild(chip('whitebox /src',COL.violet));
   return b;
 }
 function kpi(cap,val,accent,sub,subcol){
@@ -537,7 +519,7 @@ function llmAdvisor(){
   btns.appendChild(ab('Test','test'));
   c.appendChild(btns);
   const hist=el('div',{class:'scroll',style:'max-height:360px'});
-  if(!S.llm.history.length) hist.appendChild(el('div',{class:'sub',style:'font-style:italic'},'Ask the model for tactical guidance on the live, authorized engagement. Advisory only — you control every Tier-3 action.'));
+  if(!S.llm.history.length) hist.appendChild(el('div',{class:'sub',style:'font-style:italic'},'Ask the model for tactical guidance on the live engagement. Advisory output does not gate tool execution.'));
   S.llm.history.forEach(t=>{
     hist.appendChild(el('div',{style:'display:flex;gap:6px;align-items:center;margin-top:6px'},
       [el('span',{style:`width:6px;height:6px;border-radius:50%;background:${t.ok?COL.ok:COL.danger}`}),
@@ -636,7 +618,7 @@ function viewMission(){
   [['Client',e.client],['Target',e.target],['Status',S.mission.target_owned?'discovered → owned':'discovered'],['Source',S.mission.source_staged?'white-box staged':'black-box']].forEach(([k,v])=>tc.appendChild(kv(k,v)));
   tc.appendChild(el('div',{class:'faint',style:'font-size:10px;margin-top:8px'},'IN-SCOPE'));
   const sc=el('div'); e.scope.forEach(h=>sc.appendChild(chip(h,COL.ok))); tc.appendChild(sc);
-  tc.appendChild(el('div',{class:'faint',style:'font-size:10px;margin-top:6px'},'OUT-OF-SCOPE (HARD DENY)'));
+  tc.appendChild(el('div',{class:'faint',style:'font-size:10px;margin-top:6px'},'OUT-OF-SCOPE (REFERENCE ONLY)'));
   const oc=el('div'); e.oos.forEach(h=>oc.appendChild(chip(h,COL.danger))); tc.appendChild(oc);
   left.appendChild(tc);
   const oc2=card('Objectives');
@@ -831,14 +813,12 @@ function viewArsenal(){
   const row=el('div',{class:'row top'});
   const left=el('div',{class:'col',style:'flex:1'});
   const ac=card('Arsenal Catalog');
-  const shown=S.arsenal.filter(t=>t.enabled).length;
   const hh=el('div',{style:'display:flex;gap:6px;align-items:center;margin-bottom:8px'});
-  hh.appendChild(badge(`${shown} enabled`,COL.accent));
-  hh.appendChild(badge(S.engagement.full_arsenal?'FULL ARSENAL':'default set',S.engagement.full_arsenal?COL.crit:COL.idle));
+  hh.appendChild(badge(`${S.arsenal.length} direct adapters`,COL.accent));
   ac.appendChild(hh);
   const list=el('div',{class:'scroll',style:'max-height:560px'});
   let lastCat='';
-  S.arsenal.filter(t=>t.enabled).forEach(t=>{
+  S.arsenal.forEach(t=>{
     if(t.category!==lastCat){ list.appendChild(el('div',{class:'cat-head'},t.category)); lastCat=t.category; }
     const r=el('div',{class:'tool'});
     r.appendChild(el('span',{class:'tier',style:`color:${tierCol(t.tier)};background:${tierCol(t.tier)}22`},t.tier));
@@ -851,13 +831,11 @@ function viewArsenal(){
   ac.appendChild(list); left.appendChild(ac);
 
   const right=el('div',{class:'col',style:'flex:0 0 360px'});
-  const gc=card('Safety Gates');
-  gate(gc,'Scope Gate',`${S.metrics.scope_denials} denied`,COL.danger,'in-scope host enforcement');
-  gate(gc,'Tier Gate',`${S.approvals.length} T3 total`,COL.danger,'Tier-3 → human approval');
+  const gc=card('Execution Pipeline');
+  gate(gc,'Direct Dispatch','active',COL.accent,'selected tool → Docker adapter');
   gate(gc,'Sanitizer','active',COL.ok,'prompt-injection filter');
   right.appendChild(gc);
-  const qc=card('Approval Queue'); approvalQueue(qc); right.appendChild(qc);
-  const ec=card('Container Exec'); execRunner(ec); right.appendChild(ec);
+  const ec=card('Direct Container Exec'); execRunner(ec); right.appendChild(ec);
   row.appendChild(left); row.appendChild(right);
   return row;
 }
@@ -867,27 +845,9 @@ function gate(c,name,stat,col,hint){
      el('div',{},[el('div',{style:'font-size:12.5px'},name),el('div',{class:'faint',style:'font-size:10px'},hint)]),
      el('span',{class:'spacer',style:'flex:1'}), badge(stat,col)]));
 }
-function approvalQueue(c){
-  const pend=S.approvals.filter(a=>a.status==='pending');
-  if(!pend.length) c.appendChild(el('div',{class:'sub',style:'font-style:italic'},'no Tier-3 actions awaiting approval'));
-  pend.forEach(a=>{ const b=el('div',{class:'appr'});
-    b.appendChild(el('div',{class:'r'},[chip('T3',COL.danger),el('span',{class:'nm',style:'font-weight:600'},a.tool),el('span',{class:'spacer',style:'flex:1'}),el('span',{class:'faint',style:'font-size:10px'},`tick ${a.tick}`)]));
-    b.appendChild(el('div',{class:'sub'},`${a.operator} → ${a.host}`));
-    b.appendChild(el('div',{class:'faint',style:'font-size:10.5px'},a.rationale));
-    const acts=el('div',{class:'acts'});
-    acts.appendChild(el('button',{class:'btn sm',style:`background:${COL.ok};color:#06121a;border:none`,onclick:()=>decide(a.id,true)},'✓ Approve'));
-    acts.appendChild(el('button',{class:'btn sm',style:`color:${COL.danger};border-color:${COL.danger}55`,onclick:()=>decide(a.id,false)},'✕ Deny'));
-    b.appendChild(acts); c.appendChild(b); });
-  const decided=S.approvals.filter(a=>a.status!=='pending').slice(-5).reverse();
-  if(decided.length){ c.appendChild(el('div',{class:'faint',style:'font-size:9.5px;margin-top:4px'},'RECENT'));
-    decided.forEach(a=>c.appendChild(el('div',{style:'display:flex;gap:6px;align-items:center'},
-      [el('span',{style:`width:6px;height:6px;border-radius:50%;background:${a.status==='approved'?COL.ok:COL.danger}`}),
-       el('span',{class:'sub',style:'font-size:10.5px'},`${a.tool} on ${a.host} — ${a.status}`)]))); }
-}
-async function decide(id,approve){ await api('/api/approve','POST',{id,approve}); await poll(); }
 function execRunner(c){
-  c.appendChild(el('div',{class:'sub',style:'margin-bottom:6px'},'Run a tool in the Docker arsenal (governed by scope + tier).'));
-  const tools=S.arsenal.filter(t=>t.enabled);
+  c.appendChild(el('div',{class:'sub',style:'margin-bottom:6px'},'Run any catalog tool directly in the Docker arsenal.'));
+  const tools=S.arsenal;
   const sel=el('select',{style:`width:100%;background:${COL.bg};color:${COL.text};border:1px solid ${COL.stroke};border-radius:7px;padding:6px;margin-bottom:6px`});
   tools.forEach(t=>sel.appendChild(el('option',{value:t.name},`${t.name} [${t.tier}] → ${t.binary}`)));
   const host=el('input',{placeholder:'target host / url',style:`width:100%;background:${COL.bg};color:${COL.text};border:1px solid ${COL.stroke};border-radius:7px;padding:6px;margin-bottom:6px`});

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Generic login brute-force probe (Tier-3 / aggressive: the harness gates it
-behind operator approval).
+"""Generic login brute-force probe (Tier-3 / aggressive; dispatched directly).
 
 Finds a login form, learns what a FAILED login looks like, then tries a small
 generic credential list and flags any attempt whose response differs materially

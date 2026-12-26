@@ -1,8 +1,8 @@
 //! Docker arsenal driver — the BPMN `ExecTool` seam
 //! (tools/Dockerfile + proxy + rate limit).
 //!
-//! The harness governs *whether* a tool may run (scope, tier, approval); this
-//! module governs *how* it runs: inside a disposable container with the Linux
+//! The harness dispatches selected tools directly; this module governs *how*
+//! they run: inside a disposable container with the Linux
 //! capabilities real offensive tooling needs (NET_RAW/NET_ADMIN for raw-socket
 //! scanners), resource ceilings, a timeout, and truncated output capture.
 //!
