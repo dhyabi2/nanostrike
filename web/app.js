@@ -1,42 +1,21 @@
 "use strict";
-// NanoStrike web control plane — visual SPA. Vanilla JS, no build step.
-
-const COL = {
-  ok:'#34d399', warn:'#fbbf24', danger:'#f87171', crit:'#f43f5e', info:'#60a5fa',
-  idle:'#64748b', accent:'#38bdf8', violet:'#a78bfa', dim:'#94a3b8', faint:'#5e6b80',
-  text:'#e2e8f0', stroke:'#262f3e', strokeHi:'#3a485e', card:'#151b25', panelHi:'#181f2a', bg:'#0a0d12'
-};
-const sevCol = s => ({INFO:COL.info,LOW:COL.ok,MEDIUM:COL.warn,HIGH:COL.danger,CRITICAL:COL.crit}[s]||COL.dim);
-const tierCol = t => ({T1:COL.ok,T2:COL.warn,T3:COL.danger}[t]||COL.idle);
-const opCol  = s => ({ACTIVE:COL.ok,IDLE:COL.idle,COOLDOWN:COL.warn,BURNED:COL.crit}[s]||COL.idle);
-const stCol  = s => ({CANDIDATE:COL.idle,PROVEN:COL.info,ADJUDICATED:COL.violet,DISCLOSED:COL.accent,REPORTED:COL.ok,DISCARDED:COL.faint}[s]||COL.idle);
-const logCol = k => ({good:COL.ok,warn:COL.warn,bad:COL.danger,gate:COL.accent,info:COL.dim}[k]||COL.dim);
-const riskCol= r => r>0.66?COL.danger : r>0.4?COL.warn : COL.ok;
-
-// BPMN node metadata (labels + gateways) for the flow map
-const NODES = {
- Entry:['Parse Request',0],CreateMission:['Create Mission',0],BuildTarget:['Build Target',0],
- GwSource:['Source Staged?',1],Whitebox:['White-Box Ingest',0],Blackbox:['Black-Box Recon',0],
- AttackGraph:['Attack Graph',0],ContextPack:['Context Pack',0],Dispatch:['Dispatch Tick',0],
- LlmCall:['safeLLMCall()',0],GwLlmOk:['Valid ≥10ch?',1],LlmFallback:['LLM Fallback',0],ParseJson:['3-Tier Parse',0],
- SelectTool:['Select Tool',0],ExecTool:['Execute Adapter',0],Sanitize:['Sanitize',0],
- StoreEvidence:['Store Evidence',0],GwProven:['Tool-Proven?',1],UpdateRisk:['Update Risk',0],GwBurn:['Risk>Max?',1],
- BurnOp:['Burn Operator',0],GwDone:['Objectives Met?',1],Adjudicate:['Adjudicate',0],Disclosure:['Disclosure',0],
- DraftReport:['Draft Advisory',0],EmitUi:['Emit Report',0],End:['Complete',0]
-};
-const LANES = [
- ['Interfaces & Entry', COL.accent, ['Entry','EmitUi','End']],
- ['Mission Control', COL.ok, ['CreateMission','BuildTarget','ContextPack','Dispatch','UpdateRisk','GwBurn','BurnOp','GwDone']],
- ['LLM Gateway', COL.violet, ['LlmCall','GwLlmOk','LlmFallback','ParseJson']],
- ['Recon & Source', COL.info, ['GwSource','Whitebox','Blackbox','AttackGraph']],
- ['Arsenal & Execution', COL.warn, ['SelectTool','ExecTool','Sanitize']],
- ['Evidence & Disclosure', COL.crit, ['StoreEvidence','GwProven','Adjudicate','Disclosure','DraftReport']],
-];
+// NanoStrike web control plane — visual SPA. Vanilla JS, ES modules, no build step.
+import {
+  COL, sevCol, tierCol, opCol, stCol, logCol, riskCol, proofCol, NODES, LANES,
+  el, $, badge, chip, meter, donut, card, kv, copyBtn,
+  roundRect, drawArrow, wrapText, wrapTextCentered, hexA, ICON,
+} from './js/util.js';
+import * as F from './js/filters.js';
+import * as EXPORT from './js/exports.js';
+import { connectEvents } from './js/sse.js';
 
 const VIEWS = [
   ['dashboard','Command'], ['flow','Harness Flow'], ['mission','Mission'], ['swarm','Swarm'],
-  ['recon','Recon'], ['arsenal','Arsenal'], ['evidence','Evidence'], ['benchmark','Benchmark']
+  ['recon','Recon'], ['arsenal','Arsenal'], ['findings','Findings'], ['agent','Agent'],
+  ['scope','Scope'], ['benchmark','Benchmark']
 ];
+// Workspace filter state (shared across renders; mirrored in the URL hash).
+let WS = { ...F.DEFAULT_CRITERIA };
 
 let S = null;            // latest snapshot
 let VIEW = 'setup';
@@ -44,50 +23,6 @@ let selFinding = null;
 let draft = null;        // setup form state
 let dbg = [];            // console log
 let DEBUG = false;
-
-// ---- DOM helpers -----------------------------------------------------------
-function el(tag, attrs={}, kids=[]){
-  const n=document.createElement(tag);
-  for(const k in attrs){
-    if(k==='class') n.className=attrs[k];
-    else if(k==='html') n.innerHTML=attrs[k];
-    else if(k.startsWith('on')) n.addEventListener(k.slice(2),attrs[k]);
-    else if(k==='style') n.setAttribute('style',attrs[k]);
-    else n.setAttribute(k,attrs[k]);
-  }
-  (Array.isArray(kids)?kids:[kids]).forEach(c=>{ if(c==null)return;
-    n.appendChild(typeof c==='string'?document.createTextNode(c):c); });
-  return n;
-}
-const $ = s => document.querySelector(s);
-
-function badge(txt,color){ return el('span',{class:'badge',style:`color:${color};border-color:${color}55;background:${color}22`},
-  [el('span',{class:'dot',style:`background:${color}`}), txt]); }
-function chip(txt,color){ return el('span',{class:'chip',style:`color:${color};background:${color}2a`},txt); }
-function meter(frac,color,markFrac){
-  const m=el('div',{class:'meter'+(markFrac!=null?' mark':'')});
-  m.appendChild(el('i',{style:`width:${Math.max(0,Math.min(1,frac))*100}%;background:${color}`}));
-  if(markFrac!=null){ m.style.setProperty('--m',markFrac); const after=el('span'); }
-  if(markFrac!=null){ m.querySelector('i'); const mk=el('u',{style:`position:absolute;top:-2px;bottom:-2px;left:${markFrac*100}%;width:2px;background:${COL.crit}`}); m.appendChild(mk); }
-  return m;
-}
-function donut(frac,color,size,big,small){
-  frac=Math.max(0,Math.min(1,frac));
-  const r=size*0.42, c=2*Math.PI*r, off=c*(1-frac*0.75), rot=135;
-  const ns='http://www.w3.org/2000/svg';
-  const wrap=el('div',{class:'donut',style:`width:${size}px;height:${size}px`});
-  const svg=document.createElementNS(ns,'svg'); svg.setAttribute('width',size); svg.setAttribute('height',size);
-  const mk=(dash,col)=>{const p=document.createElementNS(ns,'circle');
-    p.setAttribute('cx',size/2);p.setAttribute('cy',size/2);p.setAttribute('r',r);
-    p.setAttribute('fill','none');p.setAttribute('stroke',col);p.setAttribute('stroke-width',size*0.09);
-    p.setAttribute('stroke-linecap','round');p.setAttribute('stroke-dasharray',`${c*0.75} ${c}`);
-    p.setAttribute('transform',`rotate(${rot} ${size/2} ${size/2})`); if(dash!=null){p.setAttribute('stroke-dashoffset',dash);} return p;};
-  svg.appendChild(mk(null,COL.panelHi));
-  const v=mk(null,color); v.setAttribute('stroke-dasharray',`${c*0.75*frac} ${c}`); svg.appendChild(v);
-  wrap.appendChild(svg);
-  wrap.appendChild(el('div',{class:'ctr'},[el('div',{class:'n',style:`color:${color}`},big),el('div',{class:'l'},small)]));
-  return wrap;
-}
 
 // ---- API -------------------------------------------------------------------
 // Bearer token for authenticated deployments. On a loopback/dev server with auth
@@ -145,18 +80,28 @@ function showLogin(){
 }
 function afterState(){
   if(!S) return;
-  // Deep-link: #<view> (e.g. #flow) selects a view directly once launched, so a
-  // specific screen can be opened or shared by URL.
-  const h=(location.hash||'').replace('#','');
-  if(h && S.run!=='idle' && VIEWS.some(([id])=>id===h)){ if(VIEW!==h && !window.__hashApplied){ VIEW=h; window.__hashApplied=true; } }
+  // Deep-link: #<view> (e.g. #flow), or the shareable workspace hash
+  // (#findings?sev=HIGH&q=sql…). Parse once per hash change.
+  let {view:h, criteria} = F.parseHash(location.hash||'');
+  if(h==='evidence') h='findings'; // legacy alias
+  const known = VIEWS.some(([id])=>id===h);
+  if(h && S.run!=='idle' && known && !window.__hashApplied){
+    if(VIEW!==h) VIEW=h;
+    if(h==='findings') WS={...criteria};
+    window.__hashApplied=true;
+  }
   // gate: stay on setup until launched
-  if(VIEW==='setup' && S.run!=='idle') VIEW = (h && VIEWS.some(([id])=>id===h)) ? h : 'dashboard';
+  if(VIEW==='setup' && S.run!=='idle') VIEW = known ? h : 'dashboard';
   renderChrome(); // header/sidebar/status only — never touches #content inputs
   // Don't rebuild the content view while the user is typing in it: that would
   // destroy the focused field on every poll and steal the cursor mid-keystroke.
   const ae=document.activeElement;
   const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && $('#content').contains(ae);
   if(typing) return; // next poll re-renders once focus leaves the field
+  // Diff path: if the findings workspace is already mounted, refresh its list
+  // in place instead of rebuilding the whole view (keeps scroll, selection,
+  // open panels and filter chips intact across polls/live events).
+  if(VIEW==='findings' && renderedView==='findings' && wsUpdate){ wsUpdate(); return; }
   renderActive();
 }
 
@@ -184,7 +129,7 @@ function renderChrome(){
   nav.appendChild(el('div',{class:'nav-sep'}));
   VIEWS.forEach(([id,label])=>{
     let bdg=null;
-    if(S && id==='evidence'&&S.metrics.reported>0) bdg=[S.metrics.reported,COL.ok];
+    if(S && id==='findings'){ const n=(S.metrics.confirmed||0)||S.findings.filter(f=>(f.kind||'VULNERABILITY')!=='OBSERVATION').length; if(n>0) bdg=[n, S.metrics.confirmed>0?COL.ok:COL.info]; }
     const disabled = !S || S.run==='idle';
     const it=navItem(id,label,ICON[id]||ICON.dashboard, VIEW===id, bdg, disabled);
     nav.appendChild(it);
@@ -216,7 +161,10 @@ function navItem(id,label,icon,active,bdg,disabled){
     style:disabled?'opacity:.4;pointer-events:none':''},
     [el('span',{class:'nav-ico',html:icon}), label]);
   if(bdg) it.appendChild(el('span',{class:'nav-badge',style:`background:${bdg[1]}`},String(bdg[0])));
-  if(!disabled){ const go=()=>{VIEW=id;renderChrome();renderActive();};
+  if(!disabled){ const go=()=>{VIEW=id; window.__hashApplied=true;
+      const hash = id==='findings' ? ('#'+F.encodeHash('findings',WS)) : ('#'+id);
+      if(location.hash!==hash) history.replaceState(null,'',hash);
+      renderChrome();renderActive();};
     it.addEventListener('click',go);
     it.addEventListener('keydown',e=>{ if(e.key==='Enter'||e.key===' '){e.preventDefault();go();} }); }
   return it;
@@ -236,13 +184,16 @@ function renderStatus(){
 // ---- views -----------------------------------------------------------------
 function renderActive(){
   const root=$('#content');
+  if(VIEW!=='findings'){ wsUpdate=null; } // workspace unmounted
+  renderedView=VIEW;
   if(VIEW==='setup'){ root.innerHTML=''; root.appendChild(viewSetup()); return; }
   if(VIEW==='settings'){ root.innerHTML=''; root.appendChild(viewSettings()); return; }
   if(!S){ return; }
   root.innerHTML='';
   const fn={dashboard:viewDashboard,flow:viewFlow,mission:viewMission,swarm:viewSwarm,
-            recon:viewRecon,arsenal:viewArsenal,evidence:viewEvidence,benchmark:viewBenchmark}[VIEW];
-  root.appendChild(fn());
+            recon:viewRecon,arsenal:viewArsenal,findings:viewFindings,agent:viewAgent,
+            scope:viewScope,benchmark:viewBenchmark}[VIEW];
+  root.appendChild((fn||viewDashboard)());
 }
 
 /* ---------- Settings (LLM + security) ---------- */
@@ -489,8 +440,6 @@ function kpi(cap,val,accent,sub,subcol){
     el('div',{class:'val'},[el('span',{class:'bar',style:`background:${accent}`}),val]),
     el('div',{class:'sub2',style:`color:${subcol}`},sub)]);
 }
-function card(title){ const c=el('div',{class:'card'}); if(title) c.appendChild(el('h3',{},title)); return c; }
-function kv(k,v){ return el('div',{class:'kv'},[el('span',{class:'k'},k),el('span',{},String(v))]); }
 function logLine(e){ return el('div',{class:'line'},[el('span',{class:'t'},String(e.tick)),
   el('span',{class:'d',style:`background:${logCol(e.kind)}`}),
   el('span',{style:`color:${e.kind==='bad'?COL.danger:e.kind==='warn'?COL.warn:e.kind==='gate'?COL.accent:e.kind==='good'?COL.text:COL.dim}`},e.msg)]); }
@@ -741,7 +690,7 @@ function drawGraph(cv,H){
   const nodes=(G&&G.nodes)||[], edges=(G&&G.edges)||[];
   const N=nodes.length;
   if(N===0){
-    if(S.recon.graph_nodes>0) return drawGraphSynthetic(g,W,H);  // older snapshot: counts only
+    // No fabricated topology: if the engine has mapped no real nodes yet, say so.
     g.fillStyle=COL.faint;g.font='12px sans-serif';g.textAlign='center';
     g.fillText('attack graph builds as the engine crawls the in-scope hosts',W/2,H/2);g.textAlign='left';return;
   }
@@ -791,23 +740,6 @@ function drawGraph(cv,H){
   g.fillStyle=COL.dim;g.font='10.5px sans-serif';
   g.fillText(`${N} nodes · ${edges.length} edges · ${maxD} hops · ${fN} findings — live from the engine crawl`,12,H-12);
 }
-// Fallback only for snapshots that carry counts but no topology.
-function drawGraphSynthetic(g,W,H){
-  const n=Math.min(36,S.recon.graph_nodes);
-  let seed=0x9E3779B9 ^ (n*2654435761>>>0);
-  const rng=()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return ((seed>>>0)/4294967295);};
-  const pad=28, pts=[];
-  for(let i=0;i<n;i++) pts.push([pad+rng()*(W-2*pad),pad+rng()*(H-2*pad)]);
-  const edges=Math.min(n*2,S.recon.graph_edges);
-  g.strokeStyle=hexA(COL.strokeHi,0.5);g.lineWidth=1;
-  for(let i=0;i<edges;i++){const a=i%n,b=(i*7+3)%n;if(a!==b){g.beginPath();g.moveTo(pts[a][0],pts[a][1]);g.lineTo(pts[b][0],pts[b][1]);g.stroke();}}
-  const hot=Math.min(6,S.findings.length);
-  pts.forEach((p,i)=>{const isHot=i<hot;const c=isHot?COL.crit:(i%4===0?COL.accent:COL.info);
-    g.fillStyle=c;g.beginPath();g.arc(p[0],p[1],isHot?6:4,0,7);g.fill();
-    if(isHot){g.strokeStyle=hexA(c,0.5);g.beginPath();g.arc(p[0],p[1],9,0,7);g.stroke();}});
-  g.fillStyle=COL.dim;g.font='10.5px sans-serif';g.fillText(`${n} nodes · ${edges} edges · ${hot} hot paths (counts only)`,12,H-12);
-}
-
 /* ---------- Arsenal ---------- */
 function viewArsenal(){
   const row=el('div',{class:'row top'});
@@ -863,73 +795,338 @@ function execRunner(c){
   c.appendChild(sel); c.appendChild(host); c.appendChild(run); c.appendChild(out);
 }
 
-/* ---------- Evidence ---------- */
-function viewEvidence(){
-  if(selFinding==null && S.findings.length) selFinding=S.findings[S.findings.length-1].id;
+/* ---------- Findings Workspace ---------- */
+let wsListScroll=0;         // preserve list scroll across polls
+let detailTab='evidence';   // active detail tab
+let showObservations=false; // toggle vulns vs recon observations
+let wsUpdate=null;          // in-place list refresher (set while workspace is mounted)
+let renderedView=null;      // which view the content DOM currently holds
+let detailRenderedId=null;  // finding id the detail panel currently shows
+
+function viewFindings(){
+  // Vulns live in S.findings (WEAKNESS/VULNERABILITY); recon observations are a
+  // separate top-level stream the engine keeps apart from security findings.
+  const vulns = F.splitObservations(S.findings).vulns;
+  const observations = S.observations || [];
+
+  const wrap=el('div');
+  // ── toolbar: counts, vuln/observation toggle, search, sort, exports ──
+  const bar=el('div',{style:'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px'});
+  const tog=(label,on,fn)=>el('button',{class:'btn sm '+(on?'info':'dim'),onclick:fn},label);
+  bar.appendChild(tog(`Vulnerabilities (${vulns.length})`,!showObservations,()=>{showObservations=false;renderActive();}));
+  bar.appendChild(tog(`Observations (${observations.length})`,showObservations,()=>{showObservations=true;renderActive();}));
+  bar.appendChild(el('span',{style:'width:1px;height:20px;background:'+COL.stroke}));
+  bar.appendChild(badge(`${vulns.filter(f=>f.proof==='CONFIRMED').length} confirmed`,COL.ok));
+  bar.appendChild(badge(`${S.metrics.discarded_unproven||0} discarded`,COL.faint));
+  const search=el('input',{type:'search',placeholder:'search title / evidence / host…',value:WS.query,
+    style:`flex:1;min-width:160px;background:${COL.bg};color:${COL.text};border:1px solid ${COL.stroke};border-radius:7px;padding:6px 9px;font-size:12px`,
+    oninput:e=>{WS.query=e.target.value;syncHash();updateList();}});
+  bar.appendChild(search);
+  wrap.appendChild(bar);
+
+  if(!showObservations){
+    // ── facet filters ──
+    const fac=F.facets(vulns);
+    const fbar=el('div',{style:'display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px;align-items:center'});
+    const group=(label,key,vals,colFn)=>{
+      if(!vals.length) return;
+      const g=el('div',{style:'display:flex;gap:4px;align-items:center;flex-wrap:wrap'});
+      g.appendChild(el('span',{class:'faint',style:'font-size:9.5px;text-transform:uppercase'},label));
+      vals.forEach(v=>{ const on=WS[key].includes(v); const c=colFn?colFn(v):COL.accent;
+        g.appendChild(el('button',{class:'chipbtn',style:`font-size:10px;padding:2px 8px;border-radius:10px;cursor:pointer;border:1px solid ${on?c:COL.stroke};color:${on?c:COL.dim};background:${on?c+'22':'transparent'}`,
+          onclick:()=>{WS[key]=F.toggleIn(WS[key],v);syncHash();renderActive();}},v)); });
+      fbar.appendChild(g);
+    };
+    group('severity','severity',fac.severity,sevCol);
+    group('state','state',fac.state,stCol);
+    group('category','category',fac.category);
+    group('tool','tool',fac.tool);
+    const conf=el('button',{class:'btn sm '+(WS.confirmedOnly?'ok':'dim'),onclick:()=>{WS.confirmedOnly=!WS.confirmedOnly;syncHash();renderActive();}},WS.confirmedOnly?'✓ confirmed only':'confirmed only');
+    fbar.appendChild(conf);
+    const grp=el('button',{class:'btn sm '+(WS.group?'info':'dim'),onclick:()=>{WS.group=!WS.group;syncHash();renderActive();}},WS.group?'grouped':'group dupes');
+    fbar.appendChild(grp);
+    // sort control
+    const sortSel=el('select',{style:`background:${COL.bg};color:${COL.text};border:1px solid ${COL.stroke};border-radius:7px;padding:4px;font-size:11px`,
+      onchange:e=>{WS.sort=e.target.value;syncHash();renderActive();}});
+    [['severity','sev'],['cvss','cvss'],['proof','proof'],['id','newest'],['host','host'],['tool','tool']].forEach(([v,l])=>{
+      const o=el('option',{value:v},'sort: '+l); if(WS.sort===v)o.setAttribute('selected','true'); sortSel.appendChild(o); });
+    fbar.appendChild(sortSel);
+    fbar.appendChild(el('button',{class:'btn sm dim',onclick:()=>{WS={...F.DEFAULT_CRITERIA};syncHash();renderActive();}},'clear'));
+    wrap.appendChild(fbar);
+    // export buttons
+    const ex=el('div',{style:'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px'});
+    const rows=()=>currentFiltered(vulns);
+    ex.appendChild(el('span',{class:'faint',style:'font-size:9.5px;align-self:center'},'EXPORT'));
+    ex.appendChild(el('button',{class:'btn sm dim',onclick:()=>EXPORT.download('findings.json',EXPORT.toJSON(rows()),'application/json')},'JSON'));
+    ex.appendChild(el('button',{class:'btn sm dim',onclick:()=>EXPORT.download('findings.csv',EXPORT.toCSV(rows()),'text/csv')},'CSV'));
+    ex.appendChild(el('button',{class:'btn sm dim',onclick:()=>EXPORT.download('findings.md',EXPORT.toMarkdown(rows(),{target:S.engagement.target}),'text/markdown')},'Markdown'));
+    ex.appendChild(el('button',{class:'btn sm dim',onclick:()=>EXPORT.download('findings.sarif',EXPORT.toSARIF(rows()),'application/json')},'SARIF'));
+    wrap.appendChild(ex);
+  }
+
   const row=el('div',{class:'row top'});
   const left=el('div',{class:'col',style:'flex:1'});
-  const fc=card('Findings');
-  const hh=el('div',{style:'display:flex;gap:6px;margin-bottom:8px'});
-  hh.appendChild(badge(`${S.findings.length} total`,COL.info));
-  hh.appendChild(badge(`${S.metrics.reported} reported`,COL.ok));
-  hh.appendChild(badge(`${S.metrics.critical_highs} crit/high`,COL.danger));
-  fc.appendChild(hh);
-  const list=el('div',{class:'scroll',style:'max-height:560px'});
-  if(!S.findings.length) list.appendChild(el('div',{class:'sub',style:'font-style:italic'},'findings appear as operators prove vulnerabilities'));
-  [...S.findings].reverse().forEach(f=>list.appendChild(findRow(f)));
-  fc.appendChild(list); left.appendChild(fc);
-  const right=el('div',{class:'col',style:'flex:0 0 360px'});
-  const dc=card('Disclosure Pipeline');
-  const f=S.findings.find(x=>x.id===selFinding);
-  if(f) findDetail(dc,f); else dc.appendChild(el('div',{class:'sub'},'select a finding'));
+  const fc=card(null);
+  const listWrap=el('div',{id:'ws-list',class:'scroll',style:'max-height:620px'});
+  fc.appendChild(listWrap); left.appendChild(fc);
+  const right=el('div',{class:'col',style:'flex:0 0 380px'});
+  const dc=el('div',{class:'card',id:'ws-detail'});
   right.appendChild(dc);
   row.appendChild(left); row.appendChild(right);
-  return row;
+  wrap.appendChild(row);
+
+  // initial fill + expose the in-place refresher so polls don't rebuild the view
+  wsUpdate=updateList;
+  setTimeout(()=>{ updateList(); const lw=$('#ws-list'); if(lw){ lw.scrollTop=wsListScroll;
+    lw.addEventListener('scroll',()=>{wsListScroll=lw.scrollTop;}); } },0);
+  return wrap;
+
+  // ---- in-place list update (diff-ish: rebuild list body only, keep view) ----
+  function currentFiltered(src){
+    let arr=F.applyFilters(src,WS);
+    arr=F.sortFindings(arr,WS.sort,WS.dir);
+    return arr;
+  }
+  function updateList(){
+    const listWrap=$('#ws-list'); if(!listWrap) return;
+    const src = showObservations ? observations : vulns;
+    const arr = showObservations ? src : currentFiltered(src);
+    const prev = listWrap.scrollTop;
+    listWrap.innerHTML='';
+    if(!arr.length){ listWrap.appendChild(el('div',{class:'sub',style:'font-style:italic;padding:8px'},
+      showObservations?'recon observations appear here (ports, reachable hosts, discovered paths)':'no findings match the current filters')); renderDetail(); return; }
+    if(!showObservations && WS.group){
+      F.groupDuplicates(arr).forEach(grp=>{
+        if(grp.items.length>1) listWrap.appendChild(el('div',{class:'cat-head'},`${grp.items.length}× — ${grp.items[0].title.slice(0,60)}`));
+        grp.items.forEach(f=>listWrap.appendChild(findRow(f)));
+      });
+    } else {
+      arr.forEach(f=> listWrap.appendChild(showObservations?obsRow(f):findRow(f)));
+    }
+    listWrap.scrollTop=prev;
+    renderDetail();
+  }
+  function renderDetail(force){
+    const dc=$('#ws-detail'); if(!dc) return;
+    if(showObservations){ dc.innerHTML=''; detailRenderedId=null; dc.appendChild(el('div',{class:'sub'},'Observations are recon/discovery signals that feed the attack surface — not security findings.')); return; }
+    const f=vulns.find(x=>x.id===selFinding) || null;
+    const key = f ? f.id : null;
+    // Only rebuild the detail when the selection changed — a bare poll must not
+    // wipe an open tab or re-fire its evidence/advisory fetch.
+    if(!force && key===detailRenderedId) return;
+    detailRenderedId=key;
+    dc.innerHTML='';
+    if(!f){ dc.appendChild(el('div',{class:'sub'},'select a finding to see its evidence, proof and advisory')); return; }
+    findDetail(dc,f);
+  }
 }
+
 function findRow(f){
-  const sel=()=>{selFinding=f.id;renderActive();};
+  const sel=()=>{selFinding=f.id; detailTab='evidence'; detailRenderedId=f.id; const dc=$('#ws-detail'); if(dc){dc.innerHTML=''; findDetail(dc,f);} document.querySelectorAll('#ws-list .find').forEach(n=>n.classList.toggle('sel', n.dataset.fid==String(f.id)));};
   const r=el('div',{class:'find'+(f.id===selFinding?' sel':''),role:'button',tabindex:'0','aria-pressed':f.id===selFinding?'true':'false',
     onclick:sel,onkeydown:e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();sel();}}});
+  r.dataset.fid=String(f.id);
   r.appendChild(el('div',{class:'sevbar',style:`background:${sevCol(f.severity)}`}));
   const b=el('div',{class:'body'}); b.appendChild(el('div',{class:'ttl'},f.title));
   b.appendChild(el('div',{class:'meta'},`${f.host} · ${f.tool} · ${f.category||'?'}`));
   r.appendChild(b);
   const rt=el('div',{class:'right'});
   rt.appendChild(el('span',{style:`color:${sevCol(f.severity)};font-size:10px`},f.severity));
-  rt.appendChild(el('div',{style:`color:${stCol(f.state)};font-size:9px`},f.state));
+  rt.appendChild(el('div',{style:`color:${proofCol(f.proof)};font-size:9px`,title:f.gate_reason||''},f.proof||f.state));
   if(f.cvss>0) rt.appendChild(el('div',{style:'font-size:10px'},`CVSS ${f.cvss.toFixed(1)}`));
-  rt.appendChild(el('div',{title:f.structured?'structured detector signal':'generic keyword match',style:`font-size:8.5px;color:${f.structured?COL.ok:COL.faint}`},f.structured?'● structured':'○ heuristic'));
   r.appendChild(rt);
   return r;
 }
+function obsRow(o){
+  const r=el('div',{class:'find'});
+  r.appendChild(el('div',{class:'sevbar',style:`background:${COL.idle}`}));
+  const b=el('div',{class:'body'}); b.appendChild(el('div',{class:'ttl'},o.title));
+  b.appendChild(el('div',{class:'meta'},`${o.host} · ${o.tool} · ${o.category||'recon'}`));
+  r.appendChild(b);
+  r.appendChild(el('div',{class:'right'},[el('span',{style:`color:${COL.idle};font-size:9px`},'OBSERVATION')]));
+  return r;
+}
+
+// Honest confirmation detail — real proof ladder + evidence/advisory tabs.
 function findDetail(c,f){
   c.appendChild(el('div',{style:'font-size:15px;font-weight:600'},f.title));
-  const bb=el('div',{style:'margin:6px 0'}); bb.appendChild(badge(f.severity,sevCol(f.severity))); bb.appendChild(badge(f.state,stCol(f.state)));
+  const bb=el('div',{style:'margin:6px 0;display:flex;gap:4px;flex-wrap:wrap'});
+  bb.appendChild(badge(f.severity,sevCol(f.severity)));
+  bb.appendChild(badge(f.proof||'UNVERIFIED',proofCol(f.proof)));
   if(f.category) bb.appendChild(badge(f.category,COL.info));
-  if(f.cvss>0) bb.appendChild(badge(`CVSS ${f.cvss.toFixed(1)}`,COL.violet)); c.appendChild(bb);
-  [['Host',f.host],['Operator',f.operator],['Tool',f.tool],['Signal',f.structured?'structured detector':'heuristic keyword'],['Discovered',`tick ${f.tick}`]].forEach(([k,v])=>c.appendChild(kv(k,v)));
-  if(f.evidence){
-    c.appendChild(el('div',{class:'faint',style:'font-size:10px;margin:10px 0 4px'},'EVIDENCE (real tool output)'));
-    c.appendChild(el('div',{class:'mono',style:`background:${COL.bg};border:1px solid ${COL.stroke};border-radius:7px;padding:8px;font-size:10px;max-height:120px;overflow:auto;white-space:pre-wrap`},f.evidence));
+  if(f.cvss>0) bb.appendChild(badge(`CVSS ${f.cvss.toFixed(1)}`,COL.violet));
+  if(f.novel) bb.appendChild(badge('novel',COL.accent));
+  c.appendChild(bb);
+  [['Host',f.host],['Operator',f.operator],['Tool',f.tool],
+   ['Signal',f.structured?'structured detector':'heuristic keyword'],['State',f.state],['Discovered',`tick ${f.tick}`]]
+    .forEach(([k,v])=>c.appendChild(kv(k,v)));
+
+  // Honest proof ladder (earned, not assumed).
+  c.appendChild(el('div',{class:'faint',style:'font-size:10px;margin:12px 0 4px'},'CONFIRMATION LADDER'));
+  const rank=F.PROOF_RANK[f.proof]??1;
+  const refuted=f.proof==='REFUTED';
+  stage(c,'Evidence captured (artifact persisted)', !!(f.evidence_path||f.evidence), null);
+  stage(c,'Evidence-gated (locus + SHA-256 verified)', rank>=2, refuted?false:null);
+  stage(c,'Reproduced (class differential / negative control)', rank>=3, refuted?false:null);
+  stage(c,'Refuter-reviewed → Confirmed', rank>=4, refuted?false:null);
+  if(f.gate_reason) c.appendChild(el('div',{class:'sub',style:'font-size:10.5px;margin-top:4px;font-style:italic'},f.gate_reason));
+  if(refuted) c.appendChild(el('div',{style:`margin-top:6px;color:${COL.danger};font-size:11px`},'✕ Rejected by the deterministic refuter — not a confirmed vulnerability.'));
+
+  // Evidence integrity.
+  if(f.evidence_sha256){
+    const sh=el('div',{style:'margin-top:10px'});
+    sh.appendChild(el('div',{class:'faint',style:'font-size:10px'},'EVIDENCE SHA-256'));
+    sh.appendChild(el('div',{style:'display:flex;gap:6px;align-items:center'},[
+      el('code',{style:`font-size:9.5px;word-break:break-all;color:${COL.dim}`},f.evidence_sha256),
+      copyBtn(()=>f.evidence_sha256,'copy')]));
+    c.appendChild(sh);
   }
-  c.appendChild(el('div',{class:'faint',style:'font-size:10px;margin:10px 0 6px'},'PIPELINE — evidence → adjudicate → novelty/CVSS → advisory'));
-  const proven=f.state!=='CANDIDATE'&&f.state!=='DISCARDED';
-  const adj=['ADJUDICATED','DISCLOSED','REPORTED'].includes(f.state);
-  const disc=['DISCLOSED','REPORTED'].includes(f.state);
-  stage(c,'Evidence captured to vault',proven,null);
-  stage(c,'Adjudicated (structured-signal confirm)',adj,null);
-  stage(c,'Novelty — first of (category, host)',disc,f.novel);
-  stage(c,'Reproducible signal (structured)',disc,f.poc_live);
-  stage(c,'Evidence corroborated (refuter)',disc,f.refuter_pass);
-  stage(c,'CVSS v3.1 scored',f.cvss>0,null);
-  stage(c,'Draft advisory written (reports/)',f.state==='REPORTED',null);
-  if(f.state==='REPORTED') c.appendChild(el('div',{style:`margin-top:10px;background:${COL.ok}22;border:1px solid ${COL.ok}55;border-radius:8px;padding:10px`},
-    [el('div',{style:`color:${COL.ok}`},`✓ reports/finding-${f.id}.md written`),
-     el('div',{class:'sub',style:'font-size:10.5px'},f.novel?'novel in this engagement — candidate for coordinated disclosure':'duplicate of an earlier (category, host) finding')]));
+
+  // Tabs: Evidence (excerpt) · Raw artifact (fetched) · Advisory (fetched).
+  const tabs=el('div',{style:'display:flex;gap:4px;margin:12px 0 6px'});
+  const body=el('div',{id:'detail-tabbody'});
+  const mkTab=(id,label)=>el('button',{class:'btn sm '+(detailTab===id?'info':'dim'),style:'font-size:10px',
+    onclick:()=>{detailTab=id; fillTab();}},label);
+  tabs.appendChild(mkTab('evidence','Evidence'));
+  tabs.appendChild(mkTab('raw','Raw artifact'));
+  tabs.appendChild(mkTab('advisory','Advisory'));
+  c.appendChild(tabs); c.appendChild(body);
+  fillTab();
+
+  function pre(txt){ return el('div',{class:'mono',style:`background:${COL.bg};border:1px solid ${COL.stroke};border-radius:7px;padding:8px;font-size:10px;max-height:240px;overflow:auto;white-space:pre-wrap`},txt); }
+  function fillTab(){
+    c.querySelectorAll('.btn.sm').forEach(()=>{}); // (tab button styles refresh on re-render)
+    body.innerHTML='';
+    if(detailTab==='evidence'){
+      const head=el('div',{style:'display:flex;gap:6px;align-items:center;margin-bottom:4px'});
+      head.appendChild(el('span',{class:'faint',style:'font-size:10px'},'EVIDENCE EXCERPT (real tool output)'));
+      if(f.evidence) head.appendChild(copyBtn(()=>f.evidence,'copy'));
+      body.appendChild(head);
+      body.appendChild(pre(f.evidence||'(no evidence excerpt)'));
+    } else if(detailTab==='raw'){
+      body.appendChild(el('div',{class:'sub',style:'font-size:10.5px'},'loading full artifact…'));
+      api('/api/evidence/'+f.id).then(r=>{
+        body.innerHTML='';
+        if(!r||!r.ok){ body.appendChild(el('div',{class:'sub'},(r&&r.error)||'no artifact')); return; }
+        const meta=el('div',{style:'display:flex;gap:6px;align-items:center;margin-bottom:4px;flex-wrap:wrap'});
+        meta.appendChild(badge(r.artifact_present?'artifact present':'artifact missing',r.artifact_present?COL.ok:COL.danger));
+        meta.appendChild(badge(r.sha256_verified?'SHA-256 verified':'unverified',r.sha256_verified?COL.ok:COL.warn));
+        if(r.content) meta.appendChild(copyBtn(()=>r.content,'copy'));
+        body.appendChild(meta);
+        body.appendChild(el('div',{class:'faint',style:'font-size:9.5px;margin-bottom:4px'},r.evidence_path||''));
+        body.appendChild(pre(r.content||'(empty)'));
+      });
+    } else {
+      body.appendChild(el('div',{class:'sub',style:'font-size:10.5px'},'loading advisory…'));
+      api('/api/reports/'+f.id).then(r=>{
+        body.innerHTML='';
+        if(!r||!r.ok){ body.appendChild(el('div',{class:'sub'},(r&&r.error)||'no advisory written for this finding yet')); return; }
+        const head=el('div',{style:'display:flex;gap:6px;align-items:center;margin-bottom:4px'});
+        head.appendChild(el('span',{class:'faint',style:'font-size:10px'},r.path));
+        head.appendChild(copyBtn(()=>r.markdown,'copy'));
+        body.appendChild(head);
+        body.appendChild(pre(r.markdown));
+      });
+    }
+  }
 }
 function stage(c,label,done,pass){
   const cls='stage'+(done?(pass===false?' fail':' done'):'');
-  c.appendChild(el('div',{class:cls},[el('span',{class:'mk'},done?(pass===false?'✕':'✓'):''),el('span',{style:`color:${done?COL.text:COL.faint}`},label)]));
+  c.appendChild(el('div',{class:cls},[el('span',{class:'mk'},done?(pass===false?'✕':'✓'):(pass===false?'✕':'')),el('span',{style:`color:${done?COL.text:(pass===false?COL.danger:COL.faint)}`},label)]));
+}
+
+/* ---------- Agent timeline ---------- */
+function viewAgent(){
+  const wrap=el('div');
+  const h=el('div',{style:'display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap'});
+  h.appendChild(el('h3',{style:'margin:0;font-size:15px'},'Agent Timeline'));
+  h.appendChild(badge(S.llm.key_present?`${S.llm.provider_label||'model'} driving`:'no key — deterministic sweep',S.llm.key_present?COL.ok:COL.idle));
+  h.appendChild(el('span',{class:'faint',style:'font-size:10.5px'},`${S.metrics.llm_calls} model calls · ${S.metrics.llm_fallbacks} fallbacks · ${S.metrics.tool_execs} tool execs`));
+  wrap.appendChild(h);
+
+  const row=el('div',{class:'row top'});
+  const left=el('div',{class:'col',style:'flex:1'});
+  // Build a step timeline from the live exec feed + agent plan + log gates.
+  const tl=card('Steps — think · tool · result · gate');
+  const steps=buildTimeline();
+  const box=el('div',{class:'scroll',style:'max-height:560px'});
+  if(!steps.length) box.appendChild(el('div',{class:'sub',style:'font-style:italic'},'agent steps stream here once the loop runs (THINK / TOOL / RESULT / GATE)'));
+  steps.forEach(s=>box.appendChild(timelineRow(s)));
+  tl.appendChild(box); left.appendChild(tl);
+
+  const right=el('div',{class:'col',style:'flex:0 0 320px'});
+  right.appendChild(loopIntel());
+  const note=card('How the agent drives');
+  note.appendChild(el('div',{class:'sub',style:'font-size:11px;line-height:1.6'},
+    'The model sees the real attack surface, recent results, and each finding\u2019s proof level, then calls run_tool with a concrete target. Its choice steers the confirming FSM via a one-shot targeted action. With no API key, deterministic probes sweep the surface instead. There is no approval gate (direct execution).'));
+  right.appendChild(note);
+  row.appendChild(left); row.appendChild(right);
+  wrap.appendChild(row);
+  return wrap;
+}
+function buildTimeline(){
+  const steps=[];
+  const it=S.intel||{};
+  if(it.plan && it.plan.length) steps.push({type:'THINK',tick:S.tick,tool:'',txt:'priority plan: '+it.plan.join(', ')+(it.plan_rationale?(' — '+it.plan_rationale):'')});
+  (S.exec_feed||[]).forEach(r=>{
+    steps.push({type:'TOOL',tick:r.tick,tool:r.tool,txt:`→ ${r.host}`});
+    steps.push({type:'RESULT',tick:r.tick,tool:r.tool,ok:r.ok,txt:`${r.bytes}b · ${r.preview||''}`});
+  });
+  // gate/confirmation + agent lines from the activity log (lane 3=LLM, 6=evidence).
+  (S.log||[]).filter(l=>l.lane===3||l.lane===6).slice(-40).forEach(l=>{
+    const type = l.lane===6 ? (l.kind==='warn'?'REFUTE':'GATE') : (l.kind==='gate'?'AGENT':'THINK');
+    steps.push({type,tick:l.tick,tool:'',txt:l.msg});
+  });
+  steps.sort((a,b)=>a.tick-b.tick);
+  return steps.slice(-120);
+}
+function timelineRow(s){
+  const typeCol={THINK:COL.dim,TOOL:COL.accent,RESULT:COL.info,GATE:COL.ok,REFUTE:COL.danger,AGENT:COL.violet}[s.type]||COL.dim;
+  const r=el('div',{style:'display:flex;gap:8px;align-items:flex-start;margin:4px 0;padding:5px 7px;background:'+COL.bg+';border-radius:7px'});
+  r.appendChild(el('span',{style:`flex:0 0 58px;font-size:9px;font-weight:700;color:${typeCol}`},s.type));
+  r.appendChild(el('span',{class:'faint',style:'flex:0 0 42px;font-size:9.5px'},'t'+s.tick));
+  const body=el('div',{style:'flex:1;min-width:0'});
+  if(s.tool) body.appendChild(el('span',{class:'nm',style:'font-size:11px'},s.tool+' '));
+  body.appendChild(el('span',{class:'mono',style:`font-size:10.5px;color:${s.ok===false?COL.danger:COL.text};white-space:pre-wrap`},s.txt||''));
+  r.appendChild(body);
+  return r;
+}
+
+/* ---------- Scope (read-only; no approval gate — RULE 1) ---------- */
+function viewScope(){
+  const e=S.engagement;
+  const wrap=el('div');
+  wrap.appendChild(el('h3',{style:'margin:0 0 4px;font-size:15px'},'Scope'));
+  wrap.appendChild(el('div',{class:'sub',style:'margin-bottom:12px'},
+    'Engagement scope and the optional generic scope guard. This is reference + containment — NOT an approval queue: selected tools dispatch directly (direct-execution design).'));
+  const row=el('div',{class:'row top'});
+  const left=el('div',{class:'col',style:'flex:1'});
+  const inc=card('In-scope');
+  if(!e.scope.length) inc.appendChild(el('div',{class:'sub'},'none configured'));
+  e.scope.forEach(h=>inc.appendChild(el('div',{style:'display:flex;gap:8px;align-items:center;margin:3px 0'},
+    [el('span',{style:`width:8px;height:8px;border-radius:50%;background:${COL.ok}`}),el('span',{class:'mono',style:'font-size:12px'},h)])));
+  left.appendChild(inc);
+  const oos=card('Out-of-scope (reference only)');
+  if(!e.oos.length) oos.appendChild(el('div',{class:'sub'},'none listed'));
+  e.oos.forEach(h=>oos.appendChild(el('div',{style:'display:flex;gap:8px;align-items:center;margin:3px 0'},
+    [el('span',{style:`width:8px;height:8px;border-radius:50%;background:${COL.danger}`}),el('span',{class:'mono',style:'font-size:12px'},h)])));
+  left.appendChild(oos);
+  const right=el('div',{class:'col',style:'flex:0 0 340px'});
+  const guard=card('Scope guard');
+  guard.appendChild(el('div',{class:'sub',style:'font-size:11px;line-height:1.6'},
+    'An optional, operator-controlled containment set via the NANOSTRIKE_SCOPE_HOSTS env var (suffix match). It is OFF by default to preserve direct execution; when set, run_tool refuses any target outside it. It is engagement containment, not an approval gate.'));
+  guard.appendChild(el('div',{style:'margin-top:8px'},badge('authorized by: '+(e.authorized_by||'(unspecified)'),e.authorized_by?COL.ok:COL.idle)));
+  right.appendChild(guard);
+  row.appendChild(left); row.appendChild(right);
+  wrap.appendChild(row);
+  return wrap;
+}
+
+// Keep the workspace filter state mirrored in the URL hash (shareable view).
+function syncHash(){
+  if(VIEW!=='findings') return;
+  const h='#'+F.encodeHash('findings',WS);
+  if(location.hash!==h){ window.__hashApplied=true; history.replaceState(null,'',h); }
 }
 
 /* ---------- Benchmark ---------- */
@@ -980,28 +1177,30 @@ function renderConsole(){
   b.scrollTop=b.scrollHeight;
 }
 
-// ---- canvas utils ----------------------------------------------------------
-function roundRect(g,x,y,w,h,r){g.beginPath();g.moveTo(x+r,y);g.arcTo(x+w,y,x+w,y+h,r);g.arcTo(x+w,y+h,x,y+h,r);g.arcTo(x,y+h,x,y,r);g.arcTo(x,y,x+w,y,r);g.closePath();}
-function drawArrow(g,x,y,col){g.fillStyle=col;g.beginPath();g.moveTo(x,y);g.lineTo(x-7,y-3.5);g.lineTo(x-7,y+3.5);g.closePath();g.fill();}
-function wrapText(g,text,x,y,maxW,lh){const words=text.split(' ');let line='',yy=y;words.forEach(w=>{const t=line+w+' ';if(g.measureText(t).width>maxW&&line){g.fillText(line,x,yy);line=w+' ';yy+=lh;}else line=t;});g.fillText(line,x,yy);}
-function wrapTextCentered(g,text,cx,cy,maxW,lh){const words=text.split(' ');const lines=[];let line='';words.forEach(w=>{const t=line+w+' ';if(g.measureText(t).width>maxW&&line){lines.push(line);line=w+' ';}else line=t;});lines.push(line);const total=lines.length*lh;lines.forEach((l,i)=>g.fillText(l.trim(),cx,cy-total/2+i*lh+lh*0.7));}
-function hexA(hex,a){const n=parseInt(hex.slice(1),16);return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`;}
-
-// ---- icons -----------------------------------------------------------------
-const ICON={
- dashboard:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1" y="1" width="6" height="6" rx="1"/><rect x="9" y="1" width="6" height="6" rx="1"/><rect x="1" y="9" width="6" height="6" rx="1"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>',
- flow:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="3" cy="4" r="2"/><circle cx="13" cy="12" r="2"/><path d="M5 5l6 6"/></svg>',
- mission:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>',
- swarm:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="4" cy="5" r="2"/><circle cx="12" cy="5" r="2"/><circle cx="8" cy="12" r="2"/></svg>',
- recon:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="7" cy="7" r="4"/><path d="M10 10l4 4"/></svg>',
- arsenal:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="4" width="12" height="9" rx="1"/><path d="M2 7h12"/></svg>',
- evidence:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="2" width="10" height="12" rx="1"/><path d="M5 6h6M5 9h6"/></svg>',
- benchmark:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 14V7M8 14V3M13 14v-4"/></svg>',
- settings:'<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.5 1.5M11.5 11.5L13 13M13 3l-1.5 1.5M4.5 11.5L3 13"/></svg>'
-};
+// ---- live event stream (SSE) with polling fallback ------------------------
+let sseOpen=false;
+let refreshTimer=null;
+// Throttle: an SSE burst (many events per tick) coalesces into one state refetch.
+function liveRefresh(){
+  if(refreshTimer) return;
+  refreshTimer=setTimeout(()=>{ refreshTimer=null; poll(); }, 250);
+}
+function startEvents(){
+  try{
+    connectEvents((type,data)=>{
+      logDbg('s',`event ${type}`);
+      liveRefresh();
+    }, (status)=>{ sseOpen = status==='open'; logDbg(sseOpen?'s':'e',`events ${status}`); },
+    TOKEN);
+  }catch(e){ logDbg('e','SSE unavailable — polling only'); }
+}
 
 // ---- boot ------------------------------------------------------------------
 $('#console-close').addEventListener('click',()=>{DEBUG=false;$('#console').classList.add('hidden');renderChrome();});
 $('#console-clear').addEventListener('click',()=>{dbg=[];renderConsole();});
 window.addEventListener('hashchange',()=>{ window.__hashApplied=false; afterState(); });
-poll(); setInterval(poll, 600);
+poll();
+startEvents();
+// Polling fallback: brisk when the SSE stream is down, relaxed when it is live
+// (SSE drives the updates then, so this is just a safety net / keepalive).
+setInterval(()=>poll(), 2500);

@@ -138,3 +138,87 @@ code-complete-but-unrun; ❌ is not done (with why).
   removed; this is now **RULE 1 (STRICT)** in `CLAUDE.md`. Re-adding any such gate
   is a violation. I added only a **default-off** generic scope guard
   (`NANOSTRIKE_SCOPE_HOSTS`), which is engagement scoping, not an approval gate.
+
+---
+
+# Frontend / UI overhaul — status (2026-12-27)
+
+No-build vanilla JS kept (no React / bundler / htmx). `web/app.js` is now an ES
+module that imports four new modules under `web/js/`. All JS syntax-checks under
+`node --check`; the pure logic has a **14-assertion Node test** that passes
+(`web/js/__tests__/pure.test.mjs`). The backend SSE + detail endpoints were
+verified live with curl (events stream; `/api/evidence/:id`, `/api/reports/:id`
+respond; module files serve as `text/javascript`; `#findings` deep-link works).
+
+## Honesty up front (UI)
+
+- **Not rendered in a real browser this session.** The Chrome extension was not
+  connected and I did not opt into the unrelated `jevim` browser's gate, so I
+  could not watch the SPA paint. Verification is: ES-module parse (`node --check`
+  on every file incl. `app.js`), the pure-logic unit test, a field-by-field
+  cross-check of every snapshot key the UI reads against `engine.rs`, and live
+  curl of the endpoints. A **Playwright smoke spec** is provided but **not run**
+  (`web/js/__tests__/smoke.spec.mjs`).
+
+## Done (✅) / partial (⚠️) / not done (❌)
+
+- **ES-module split — ✅.** `web/js/util.js` (colors, DOM helpers, widgets,
+  canvas utils, icons, BPMN metadata), `web/js/filters.js` (pure: filter / sort /
+  group / URL-hash state), `web/js/exports.js` (pure: JSON / CSV / Markdown /
+  SARIF), `web/js/sse.js` (EventSource client w/ backoff reconnect). `app.js`
+  imports them; `index.html` loads `type="module"`.
+- **Live event stream — ✅ (backend+client).** `GET /api/events` (SSE via
+  `broadcast` + `BroadcastStream`) emits node / tool.started / tool.finished /
+  finding.created / finding.state_changed / agent.step / run.state. Client
+  reconnects with backoff; **polling remains the fallback** (2.5 s) and drives
+  updates if SSE is down. There is **no `approval.requested` event** — direct
+  execution has no approvals (RULE 1).
+- **Stop rebuilding every poll — ⚠️ partial.** The findings workspace refreshes
+  its list **in place** (`wsUpdate`) instead of rebuilding the view; scroll,
+  selection, open detail tab, and filter chips survive polls/events; the detail
+  panel only rebuilds on selection change (no per-poll re-fetch); typing in a
+  field suppresses re-render. Other views still rebuild on poll (acceptable —
+  they hold no transient user state). A full keyed DOM diff was **not** done.
+- **Findings workspace — ✅.** Facet filters (severity / state / category /
+  tool), confirmed-only toggle, text search, sort (severity / cvss / proof / id /
+  host / tool), duplicate grouping, recon **observations split into their own
+  tab** (fed by the engine's separate `observations` stream), filter state
+  mirrored in the URL hash (shareable), clear button.
+- **Evidence + reports detail — ✅.** Detail tabs **Evidence** (excerpt) / **Raw
+  artifact** (fetches `/api/evidence/:id`, shows artifact-present +
+  **SHA-256-verified** badges and full content) / **Advisory** (fetches
+  `/api/reports/:id`). Copy buttons on evidence, SHA-256, artifact and advisory.
+- **Honest confirmation status — ✅.** Real `ProofLevel` ladder rendered
+  (Evidence captured → Evidence-gated → Reproduced → Refuter-reviewed/Confirmed,
+  with a Refuted/rejected state); `gate_reason` shown; proof colour on every row.
+  No fabricated "PoC reproduced" — those came out of the engine fixes.
+- **Exports — ✅ (client-side, pure).** JSON / CSV / Markdown bundle / SARIF
+  2.1.0, each over the currently-filtered set.
+- **Agent timeline — ✅.** THINK / TOOL / RESULT / GATE / REFUTE / AGENT rows
+  built from the exec feed + plan + LLM/evidence log lanes.
+- **Scope view — ✅ (read-only).** In-scope / out-of-scope + the generic
+  `NANOSTRIKE_SCOPE_HOSTS` guard explained. **No approvals queue and no launch
+  block** — the spec's "approvals + launch-gate" item is exactly what RULE 1
+  forbids, so it was deliberately omitted (flagged below).
+- **Interactive attack graph — ⚠️ partial.** The real-topology graph (from the
+  engine crawl) was already present; I **removed the fabricated "synthetic"
+  fallback** that drew random nodes from a count (honesty). Click-to-select,
+  zoom/pan, in-graph search and a list-view alternative were **not** added (canvas
+  work I could not verify without a browser).
+- **Real progress + errors — ⚠️ partial.** Tool failures surface in the agent
+  timeline (RESULT rows go red on `ok==false`) and the log; the catalog-based
+  coverage meter on other views was left as-is.
+- **P2 (responsive / a11y / command-view simplify / misleading-indicator sweep)
+  — ❌ mostly not done.** Existing aria/role/focus affordances were preserved and
+  the new workspace rows are keyboard-activable; a broader responsive +
+  reduced-motion + aria-live pass was not attempted without browser verification.
+
+## ⚠️ Flag (RULE 1 — disclosed, not silently obeyed)
+
+The UI brief's P1 "Approvals + scope in the UI (pairs with restoring the gates):
+an approvals queue with approve/deny and a launch block until authorization + RoE
+are confirmed" **directly contradicts RULE 1 (direct execution, no gates)**. I
+did **not** build the approvals queue, approve/deny controls, `approval.requested`
+events, or any launch block. I built only the **read-only** Scope view. If you
+actually want execution gates back, that reverses commit `681f468` and RULE 1 —
+tell me explicitly and I'll wire it then, not before.

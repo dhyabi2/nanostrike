@@ -869,6 +869,44 @@ impl Engine {
         self.tool_execs += 1;
     }
 
+    /// Compact per-finding view for the live event stream (id → state/proof +
+    /// headline fields). Used by the server to diff and emit finding.created /
+    /// finding.state_changed without serialising the whole snapshot.
+    pub fn findings_brief(&self) -> Vec<Value> {
+        self.findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "id": f.id, "title": f.title, "host": f.host, "tool": f.tool,
+                    "category": f.category, "severity": f.severity.label(),
+                    "state": f.state.label(), "proof": f.proof.label(),
+                    "kind": f.kind.label(), "cvss": f.cvss,
+                })
+            })
+            .collect()
+    }
+
+    /// Evidence locator for one finding: (path, sha256, evidence excerpt, title,
+    /// tool, category). Used by GET /api/evidence/:id.
+    pub fn evidence_for(&self, id: u32) -> Option<(String, String, String, String, &'static str, String)> {
+        self.findings.iter().find(|f| f.id == id).map(|f| {
+            (
+                f.evidence_path.clone(),
+                f.evidence_sha256.clone(),
+                f.evidence.clone(),
+                f.title.clone(),
+                f.tool,
+                f.category.clone(),
+            )
+        })
+    }
+
+    /// The current run label + node, for a run.state / node event.
+    pub fn run_brief(&self) -> Value {
+        json!({ "run": self.run_label(), "tick": self.tick,
+                "node": self.node.id(), "node_label": self.node.label() })
+    }
+
     /// Resolve a catalog adapter for direct execution. Unknown names are the only
     /// lookup failure; scope, tier, autonomy, approval and arsenal opt-in do not
     /// participate in dispatch.

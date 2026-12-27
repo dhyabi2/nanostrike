@@ -20,13 +20,20 @@ mod refute;
 mod sha256;
 
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Json, Response},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Json, Response,
+    },
     routing::{get, post},
     Router,
 };
+use std::collections::HashMap;
+use std::convert::Infallible;
+use tokio::sync::broadcast;
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use engine::{Engine, RunState};
 use llm::LlmConfig;
 use model::Engagement;
@@ -56,8 +63,50 @@ pub struct Shared {
     pub llm_busy: AtomicBool,
     pub sec: auth::SecurityConfig,
     pub audit: audit::Audit,
+    /// Live event bus for Server-Sent Events (GET /api/events). Each message is
+    /// a pre-serialized JSON object with a `type` field.
+    pub events: broadcast::Sender<String>,
 }
 type St = Arc<Shared>;
+
+/// Publish one live event to any connected SSE clients. Best-effort: a send
+/// error only means no subscribers, which is fine.
+fn emit(tx: &broadcast::Sender<String>, typ: &str, mut data: serde_json::Value) {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("type".into(), json!(typ));
+        obj.insert("ts".into(), json!(audit::now_secs()));
+    }
+    let _ = tx.send(data.to_string());
+}
+
+/// Diff the engine's findings against `last` (id → "state|proof") and emit a
+/// finding.created for new ids and finding.state_changed for transitions.
+fn emit_finding_events(st: &St, last: &mut HashMap<u32, String>) {
+    let brief = { st.engine.lock().unwrap().findings_brief() };
+    for f in &brief {
+        let id = f["id"].as_u64().unwrap_or(0) as u32;
+        let key = format!(
+            "{}|{}",
+            f["state"].as_str().unwrap_or(""),
+            f["proof"].as_str().unwrap_or("")
+        );
+        match last.get(&id) {
+            None => {
+                emit(&st.events, "finding.created", f.clone());
+                last.insert(id, key);
+            }
+            Some(prev) if *prev != key => {
+                let mut v = f.clone();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("prev".into(), json!(prev));
+                }
+                emit(&st.events, "finding.state_changed", v);
+                last.insert(id, key);
+            }
+            _ => {}
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -65,6 +114,7 @@ async fn main() {
     let (key, src) = llm::key_status();
     let sec = auth::SecurityConfig::load();
     let audit = audit::Audit::new(&sec.audit_dir);
+    let (events_tx, _rx0) = broadcast::channel::<String>(256);
     let state: St = Arc::new(Shared {
         engine: Mutex::new(Engine::new(Engagement::default())),
         speed: Mutex::new(6.0),
@@ -73,6 +123,7 @@ async fn main() {
         llm_busy: AtomicBool::new(false),
         sec,
         audit,
+        events: events_tx,
     });
 
     // Background stepping task.
@@ -80,17 +131,31 @@ async fn main() {
     {
         let st = state.clone();
         tokio::spawn(async move {
+            // Per-task memory for diffing live state into granular SSE events.
+            let mut last_states: HashMap<u32, String> = HashMap::new();
+            let mut last_node = String::new();
             loop {
                 // 1) If the loop is parked on a real container job, run it off-lock.
                 let job = { st.engine.lock().unwrap().exec_job() };
                 if let Some(j) = job {
+                    let tick = { st.engine.lock().unwrap().tick };
+                    emit(&st.events, "tool.started",
+                        json!({ "tool": j.tool_name, "host": j.host, "tick": tick }));
                     // The autonomous sweep targets the bare scope host; the AI
                     // agent (when a key is configured) aims tools at specific
                     // endpoints through the /api/exec path with ToolArgs.
                     let out =
                         arsenal::run_tool(j.binary, j.tool_name, &j.host, &arsenal::ToolArgs::default())
                             .await;
+                    let (ok, bytes) = match &out {
+                        Ok(o) => (o.success, o.stdout.len() + o.stderr.len()),
+                        Err(_) => (false, 0),
+                    };
+                    let (tool, host) = (j.tool_name, j.host.clone());
                     st.engine.lock().unwrap().finish_exec(j, out);
+                    emit(&st.events, "tool.finished",
+                        json!({ "tool": tool, "host": host, "ok": ok, "bytes": bytes }));
+                    emit_finding_events(&st, &mut last_states);
                     continue; // resume stepping immediately
                 }
                 // 2) Otherwise step the harness at the configured cadence.
@@ -99,13 +164,23 @@ async fn main() {
                     (e.run == RunState::Running, *st.speed.lock().unwrap())
                 };
                 if running {
-                    {
+                    let node = {
                         let mut e = st.engine.lock().unwrap();
                         e.step();
+                        e.node.id().to_string()
+                    };
+                    if node != last_node {
+                        last_node = node.clone();
+                        let brief = { st.engine.lock().unwrap().run_brief() };
+                        emit(&st.events, "node", brief);
                     }
+                    emit_finding_events(&st, &mut last_states);
                     let ms = (1000.0 / speed.max(0.5)).clamp(20.0, 2000.0) as u64;
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 } else {
+                    // Even when idle, pick up findings produced by a manual
+                    // /api/exec run so the stream stays live.
+                    emit_finding_events(&st, &mut last_states);
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
@@ -181,6 +256,9 @@ async fn main() {
                                     .as_str()
                                     .unwrap_or("")
                                     .to_string();
+                                emit(&st.events, "agent.step", json!({
+                                    "step_type": "TOOL", "tool": tool, "target": target,
+                                    "reason": rationale }));
                                 st.engine
                                     .lock()
                                     .unwrap()
@@ -188,6 +266,8 @@ async fn main() {
                                 applied = true;
                             }
                             agent::Decision::Finish { summary } => {
+                                emit(&st.events, "agent.step",
+                                    json!({ "step_type": "FINISH", "reason": summary }));
                                 st.engine.lock().unwrap().log_external(
                                     3,
                                     true,
@@ -196,6 +276,8 @@ async fn main() {
                                 applied = true;
                             }
                             agent::Decision::Invalid(why) => {
+                                emit(&st.events, "agent.step",
+                                    json!({ "step_type": "INVALID", "reason": why }));
                                 st.engine.lock().unwrap().log_external(
                                     3,
                                     false,
@@ -203,6 +285,8 @@ async fn main() {
                                 );
                             }
                             agent::Decision::Duplicate(k) => {
+                                emit(&st.events, "agent.step",
+                                    json!({ "step_type": "SKIP", "reason": k }));
                                 st.engine.lock().unwrap().log_external(
                                     3,
                                     true,
@@ -237,12 +321,18 @@ async fn main() {
         .route("/api/benchmark", post(benchmark))
         .route("/api/llm", post(llm_advise))
         .route("/api/exec", post(exec_tool))
+        .route("/api/evidence/:id", get(evidence_detail))
+        .route("/api/reports/:id", get(report_detail))
         .route("/api/settings", get(get_settings).post(set_settings))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state.clone());
 
     let api = Router::new()
         .route("/api/health", get(health))
+        // SSE lives on the open router because EventSource cannot send an
+        // Authorization header; the handler authenticates itself (header or
+        // ?token=) when auth is enabled.
+        .route("/api/events", get(events_handler))
         .with_state(state.clone())
         .merge(guarded);
 
@@ -358,6 +448,95 @@ async fn gate(
 }
 
 // ---- handlers --------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+/// Server-Sent Events stream of live engagement activity: tool.started,
+/// tool.finished, finding.created, finding.state_changed, agent.step,
+/// run.state, node. The browser uses EventSource with auto-reconnect; polling
+/// remains a fallback. (There is no approval.requested event: direct execution
+/// has no approval gate — see CLAUDE.md RULE 1.)
+async fn events_handler(
+    State(st): State<St>,
+    Query(q): Query<EventsQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if st.sec.is_auth_enabled() {
+        let ok = auth::credential_from_headers(&headers)
+            .map(|c| st.sec.check(&c))
+            .unwrap_or(false)
+            || q.token.as_deref().map(|t| st.sec.check(t)).unwrap_or(false);
+        if !ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "authentication required" })),
+            )
+                .into_response();
+        }
+    }
+    let rx = st.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(data) => Some(Ok::<SseEvent, Infallible>(SseEvent::default().data(data))),
+        // A lagged receiver (slow client) just skips missed messages.
+        Err(_) => None,
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Full evidence artifact for a finding: the complete captured tool output,
+/// with its recorded SHA-256 and a live re-hash so the UI can show the digest
+/// and whether the on-disk artifact still verifies.
+async fn evidence_detail(State(st): State<St>, Path(id): Path<u32>) -> impl IntoResponse {
+    let locator = { st.engine.lock().unwrap().evidence_for(id) };
+    let (path, sha, excerpt, title, tool, category) = match locator {
+        Some(v) => v,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "no such finding" })),
+            )
+                .into_response()
+        }
+    };
+    let mut content = String::new();
+    let mut verified = false;
+    let mut present = false;
+    if !path.trim().is_empty() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            present = true;
+            verified = !sha.is_empty() && sha256::hex(&bytes) == sha;
+            // Cap the returned body; the file on disk is complete.
+            let text = String::from_utf8_lossy(&bytes);
+            content = text.chars().take(200_000).collect();
+        }
+    }
+    Json(json!({
+        "ok": true, "id": id, "title": title, "tool": tool, "category": category,
+        "evidence_path": path, "sha256": sha, "artifact_present": present,
+        "sha256_verified": verified, "excerpt": excerpt, "content": content,
+    }))
+    .into_response()
+}
+
+/// Draft advisory markdown for a finding (reports/finding-<id>.md).
+async fn report_detail(Path(id): Path<u32>) -> impl IntoResponse {
+    let path = format!("reports/finding-{id}.md");
+    match std::fs::read_to_string(&path) {
+        Ok(md) => Json(json!({ "ok": true, "id": id, "path": path, "markdown": md }))
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "no advisory written for this finding yet" })),
+        )
+            .into_response(),
+    }
+}
 
 async fn health() -> impl IntoResponse {
     let (key, src) = llm::key_status();
@@ -601,7 +780,11 @@ async fn control(State(st): State<St>, Json(c): Json<Control>) -> impl IntoRespo
         }
         _ => {}
     }
-    Json(json!({ "ok": true, "run": e.run_label() }))
+    let brief = e.run_brief();
+    let run = e.run_label();
+    drop(e);
+    emit(&st.events, "run.state", brief);
+    Json(json!({ "ok": true, "run": run }))
 }
 
 async fn benchmark(State(st): State<St>) -> impl IntoResponse {
@@ -763,9 +946,10 @@ async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl Int
         )
             .into_response();
     }
-    let output = arsenal::run_tool(&binary, &tool, &host, &args).await;
     // The endpoint the finding should cite is the agent's target when given.
     let locus = args.target.clone().unwrap_or_else(|| host.clone());
+    emit(&st.events, "tool.started", json!({ "tool": tool, "host": locus, "manual": true }));
+    let output = arsenal::run_tool(&binary, &tool, &host, &args).await;
     {
         let mut e = st.engine.lock().unwrap();
         match &output {
@@ -784,6 +968,10 @@ async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl Int
         }
         e.note_exec();
     }
+    emit(&st.events, "tool.finished", json!({
+        "tool": tool, "host": locus, "manual": true,
+        "ok": matches!(&output, Ok(o) if o.success),
+    }));
     match output {
         Ok(out) => Json(json!({
             "ok": true, "tool": tool, "host": host, "target": locus, "tier": tier, "binary": binary,
