@@ -133,8 +133,8 @@ code-complete-but-unrun; ❌ is not done (with why).
   loci, differential phrasing, advisory-id format) — never a host, path, payload
   or per-target branch. The benchmark answer key is target-specific **by design
   and lives only in `bench/`**, never in the engine.
-- **Safety vs. the "direct execution" decision:** commit `681f468` deliberately
-  removed approval/RoE gates. The brief asks to restore them. I added only a
-  **default-off** scope guard and did **not** reverse that decision unilaterally.
-  If you want Tier-3 approvals / RoE-at-launch back as hard gates, say so and I'll
-  wire them — it's a product call, not a bug.
+- **Safety vs. the "direct execution" decision — SETTLED:** commit `681f468`
+  deliberately removed approval/RoE/Tier gates. The user has confirmed they stay
+  removed; this is now **RULE 1 (STRICT)** in `CLAUDE.md`. Re-adding any such gate
+  is a violation. I added only a **default-off** generic scope guard
+  (`NANOSTRIKE_SCOPE_HOSTS`), which is engagement scoping, not an approval gate.
