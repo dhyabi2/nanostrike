@@ -4,15 +4,20 @@
 //! the OpenAI-compatible LLM gateway (key stays server-side), and drives the Docker arsenal
 //! through the governed ExecTool seam.
 
+mod agent;
 mod arsenal;
 mod audit;
 mod auth;
 mod benchmark;
 mod cvss;
 mod engine;
+mod evidence;
 mod llm;
 mod model;
+mod novelty;
 mod recon;
+mod refute;
+mod sha256;
 
 use axum::{
     extract::{ConnectInfo, State},
@@ -79,7 +84,12 @@ async fn main() {
                 // 1) If the loop is parked on a real container job, run it off-lock.
                 let job = { st.engine.lock().unwrap().exec_job() };
                 if let Some(j) = job {
-                    let out = arsenal::run_tool(j.binary, j.tool_name, &j.host).await;
+                    // The autonomous sweep targets the bare scope host; the AI
+                    // agent (when a key is configured) aims tools at specific
+                    // endpoints through the /api/exec path with ToolArgs.
+                    let out =
+                        arsenal::run_tool(j.binary, j.tool_name, &j.host, &arsenal::ToolArgs::default())
+                            .await;
                     st.engine.lock().unwrap().finish_exec(j, out);
                     continue; // resume stepping immediately
                 }
@@ -102,47 +112,116 @@ async fn main() {
         });
     }
 
-    // --- LLM planner: periodically let the model steer tool priorities ---
+    // --- Real AI agent loop: the model sees actual results + the discovered
+    //     attack surface and chooses the next adapter AND a concrete target,
+    //     using real tool-calling (with a JSON-action fallback). It steers the
+    //     confirming FSM via a one-shot targeted action; the deterministic sweep
+    //     remains the no-key fallback. ---
     {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
                 let has_key = st.llm_cfg.lock().unwrap().has_key();
                 if !has_key || st.llm_busy.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (running, ctx, tools) = {
+                let (running, ctx, tools, scope_host) = {
                     let e = st.engine.lock().unwrap();
                     (
                         e.run == RunState::Running || e.run == RunState::Executing,
-                        e.context_summary.clone(),
+                        e.agent_context(),
                         e.tool_names(),
+                        e.eng.scope_hosts.first().cloned().unwrap_or_default(),
                     )
                 };
-                if !running || ctx.is_empty() {
+                if !running || ctx.trim().is_empty() {
                     continue;
                 }
                 st.llm_busy.store(true, Ordering::SeqCst);
                 let cfg = st.llm_cfg.lock().unwrap().clone();
-                let system = "You are the planner for NanoStrike, an AUTHORIZED red-team meta-harness. \
-                    Given the current situation and the available tools, choose the 3-5 \
-                    tools to prioritise next for maximum coverage and signal. Output ONLY a JSON object: \
-                    {\"plan\":[\"tool\",...],\"rationale\":\"one line\"}.".to_string();
-                let user = format!("Context: {}\nAvailable tools: {}", ctx, tools.join(", "));
-                let res =
-                    tokio::task::spawn_blocking(move || llm::complete(&cfg, &system, &user)).await;
+
+                let system = "You are the autonomous operator of NanoStrike, an AUTHORIZED \
+                    white-box security engagement. You are given the real attack surface \
+                    discovered so far, recent tool results, and current findings with their \
+                    PROOF level. Choose the single best next action by calling the `run_tool` \
+                    function: pick the catalog adapter most likely to confirm a real, unproven \
+                    vulnerability, and when you have a specific endpoint from the discovered \
+                    surface, pass it as `target` (a full http(s) URL). Prefer confirming and \
+                    expanding coverage over repeating work. Call `finish` only when no \
+                    productive action remains. Respect scope; never invent endpoints."
+                    .to_string();
+
+                // Build the real tool schema from the live catalog.
+                let specs = {
+                    let a = agent::AgentState::new("", "", 0);
+                    a.tool_specs(&tools)
+                };
+                // Tool output is untrusted data — neutralise any prompt-injection
+                // directives it carries before the model reads it.
+                let safe_ctx = agent::sanitize_model_text(&ctx);
+                let messages = vec![
+                    llm::ChatMessage::system(system),
+                    llm::ChatMessage::user(safe_ctx),
+                ];
+                let res = tokio::task::spawn_blocking(move || {
+                    llm::chat_with_tools(&cfg, &messages, &specs)
+                })
+                .await;
                 st.llm_busy.store(false, Ordering::SeqCst);
-                let ok = matches!(&res, Ok(Ok(t)) if t.trim().chars().count() >= 10);
-                if let Ok(Ok(text)) = res {
-                    if let Some((plan, rationale)) = parse_plan(&text, &tools) {
-                        if !plan.is_empty() {
-                            st.engine.lock().unwrap().set_plan(plan, rationale);
+
+                let ok = matches!(&res, Ok(Ok(cr)) if !cr.tool_calls.is_empty() || cr.content.trim().chars().count() >= 10);
+                if let Ok(Ok(cr)) = res {
+                    let mut applied = false;
+                    if let Some(call) = cr.tool_calls.first() {
+                        let mut a = agent::AgentState::new("", "", 1000);
+                        match a.decide(call, &tools, &scope_host) {
+                            agent::Decision::Run { tool, target, .. } => {
+                                let rationale = call.arguments["rationale"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                st.engine
+                                    .lock()
+                                    .unwrap()
+                                    .set_agent_action(tool, target, &rationale);
+                                applied = true;
+                            }
+                            agent::Decision::Finish { summary } => {
+                                st.engine.lock().unwrap().log_external(
+                                    3,
+                                    true,
+                                    format!("AI agent requested finish: {summary}"),
+                                );
+                                applied = true;
+                            }
+                            agent::Decision::Invalid(why) => {
+                                st.engine.lock().unwrap().log_external(
+                                    3,
+                                    false,
+                                    format!("AI agent proposed an invalid action — {why}"),
+                                );
+                            }
+                            agent::Decision::Duplicate(k) => {
+                                st.engine.lock().unwrap().log_external(
+                                    3,
+                                    true,
+                                    format!("AI agent repeated a covered action ({k}) — skipped"),
+                                );
+                            }
+                        }
+                    }
+                    // Fallback: a prose plan of tool names still steers priorities.
+                    if !applied {
+                        if let Some((plan, rationale)) = parse_plan(&cr.content, &tools) {
+                            if !plan.is_empty() {
+                                st.engine.lock().unwrap().set_plan(plan, rationale);
+                            }
                         }
                     }
                 }
                 // Record planner health so the in-loop LLM gateway node branches
-                // on the real outcome instead of a random coin flip.
+                // on the real outcome instead of a coin flip.
                 st.engine.lock().unwrap().note_planner(ok);
             }
         });
@@ -642,6 +721,13 @@ fn build_prompt(e: &Engine, mode: &str) -> (String, String) {
 struct ExecPayload {
     tool: String,
     host: String,
+    /// Optional agent-supplied targeting (validated in arsenal::ToolArgs).
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
 }
 
 async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl IntoResponse {
@@ -662,18 +748,35 @@ async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl Int
 
     let tool = p.tool.clone();
     let host = p.host.clone();
-    let output = arsenal::run_tool(&binary, &tool, &host).await;
+    let args = arsenal::ToolArgs {
+        target: p.target.clone(),
+        method: None,
+        param: None,
+        data: p.data.clone(),
+        depth: p.depth,
+    };
+    // Validate args up front so a bad target is a clear 400, not a 502.
+    if let Err(e) = args.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response();
+    }
+    let output = arsenal::run_tool(&binary, &tool, &host, &args).await;
+    // The endpoint the finding should cite is the agent's target when given.
+    let locus = args.target.clone().unwrap_or_else(|| host.clone());
     {
         let mut e = st.engine.lock().unwrap();
         match &output {
             Ok(out) => {
-                let n = e.ingest_external(&tool, &host, out);
+                let n = e.ingest_external(&tool, &locus, &out.text(), &out.full_path, &out.sha256);
                 e.log_external(
                     5,
                     true,
                     format!(
                         "executed {} [{}] on {} via arsenal · {} finding(s)",
-                        tool, tier, host, n
+                        tool, tier, locus, n
                     ),
                 );
             }
@@ -682,7 +785,13 @@ async fn exec_tool(State(st): State<St>, Json(p): Json<ExecPayload>) -> impl Int
         e.note_exec();
     }
     match output {
-        Ok(out) => Json(json!({ "ok": true, "tool": tool, "host": host, "tier": tier, "binary": binary, "output": out })).into_response(),
+        Ok(out) => Json(json!({
+            "ok": true, "tool": tool, "host": host, "target": locus, "tier": tier, "binary": binary,
+            "exit_code": out.exit_code, "success": out.success, "duration_ms": out.duration_ms,
+            "evidence_path": out.full_path, "sha256": out.sha256, "truncated": out.truncated,
+            "output": out.text(),
+        }))
+        .into_response(),
         Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err, "binary": binary }))).into_response(),
     }
 }

@@ -4,6 +4,13 @@
 //! deterministic function of a finding's metric vector; representative vectors
 //! are assigned per vulnerability category. This is standard, reproducible
 //! scoring — no randomness.
+//!
+//! The per-category vector constructor (`vector_for_category`) and its metric
+//! constants are a reusable scoring library: the live pipeline currently scores
+//! from the representative-band table, and the benchmark grades `base_score`
+//! against published reference vectors, so some of the vector helpers are a
+//! deliberately-retained public surface rather than dead code.
+#![allow(dead_code)]
 
 #[derive(Clone, Copy)]
 pub struct Vector {

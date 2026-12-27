@@ -242,6 +242,192 @@ fn extract_content(json_txt: &str) -> Result<String, String> {
     Err("no content field in response".into())
 }
 
+// ----------------------------------------------------------------------------
+// Real tool-calling chat (the AI agent loop's gateway).
+// ----------------------------------------------------------------------------
+
+/// An OpenAI-style function/tool the model may call.
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON-Schema object for the tool's arguments.
+    pub parameters: serde_json::Value,
+}
+
+/// One message in the running conversation.
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    pub role: String, // "system" | "user" | "assistant" | "tool"
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(c: impl Into<String>) -> Self {
+        Self { role: "system".into(), content: c.into() }
+    }
+    pub fn user(c: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: c.into() }
+    }
+    pub fn assistant(c: impl Into<String>) -> Self {
+        Self { role: "assistant".into(), content: c.into() }
+    }
+    pub fn tool(c: impl Into<String>) -> Self {
+        Self { role: "tool".into(), content: c.into() }
+    }
+}
+
+/// A tool invocation the model asked for.
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+pub struct ChatResult {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Chat completion that advertises real `tools` and parses `tool_calls`, with a
+/// JSON-action fallback for providers/models that answer in prose. Blocking —
+/// call inside `tokio::task::spawn_blocking`.
+pub fn chat_with_tools(
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+) -> Result<ChatResult, String> {
+    if !cfg.has_key() {
+        return Err("no API key configured".into());
+    }
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+        .collect();
+    let tool_defs: Vec<serde_json::Value> = tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                }
+            })
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "model": cfg.model,
+        "messages": msgs,
+        "temperature": 0.2,
+        "max_tokens": 1800,
+    });
+    if !tool_defs.is_empty() {
+        body["tools"] = serde_json::Value::Array(tool_defs);
+        body["tool_choice"] = serde_json::Value::String("auto".into());
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(90))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {}", cfg.api_key))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string());
+
+    let txt = match resp {
+        Ok(r) => r.into_string().map_err(|e| format!("read body: {e}"))?,
+        Err(ureq::Error::Status(code, r)) => {
+            let detail = r.into_string().unwrap_or_default();
+            let snippet: String = detail.chars().take(240).collect();
+            return Err(format!("HTTP {code}: {snippet}"));
+        }
+        Err(e) => return Err(format!("transport: {e}")),
+    };
+    parse_chat_result(&txt)
+}
+
+fn parse_chat_result(json_txt: &str) -> Result<ChatResult, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json_txt).map_err(|e| format!("parse: {e}"))?;
+    if let Some(err) = v["error"]["message"].as_str() {
+        return Err(err.to_string());
+    }
+    let msg = &v["choices"][0]["message"];
+    let content = msg["content"].as_str().unwrap_or("").trim().to_string();
+    let mut tool_calls = Vec::new();
+
+    // 1) Native tool_calls array.
+    if let Some(arr) = msg["tool_calls"].as_array() {
+        for tc in arr {
+            let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let args = match tc["function"]["arguments"].as_str() {
+                // arguments is a JSON string per the OpenAI spec.
+                Some(s) => serde_json::from_str(s).unwrap_or(serde_json::json!({})),
+                // some gateways inline it as an object.
+                None => tc["function"]["arguments"].clone(),
+            };
+            tool_calls.push(ToolCall { name, arguments: args });
+        }
+    }
+
+    // 2) Fallback: a JSON action embedded in the content.
+    if tool_calls.is_empty() {
+        if let Some(tc) = parse_json_action(&content) {
+            tool_calls.push(tc);
+        }
+    }
+
+    if content.is_empty() && tool_calls.is_empty() {
+        // Reasoning models sometimes only populate `reasoning`.
+        if let Some(r) = msg["reasoning"].as_str() {
+            return Ok(ChatResult { content: r.trim().to_string(), tool_calls });
+        }
+        return Err("empty response (no content or tool_calls)".into());
+    }
+    Ok(ChatResult { content, tool_calls })
+}
+
+/// Parse a `{"tool":"name","args":{...}}` (or `{"action":...}`/`{"name":...}`)
+/// object from prose. Tolerant of a fenced ```json block.
+pub fn parse_json_action(text: &str) -> Option<ToolCall> {
+    let candidate = if let Some(start) = text.find("```") {
+        let rest = &text[start + 3..];
+        let end = rest.find("```")?;
+        rest[..end].trim_start_matches("json").trim().to_string()
+    } else {
+        let a = text.find('{')?;
+        let b = text.rfind('}')?;
+        if b <= a {
+            return None;
+        }
+        text[a..=b].to_string()
+    };
+    let v: serde_json::Value = serde_json::from_str(&candidate).ok()?;
+    let name = v["tool"]
+        .as_str()
+        .or_else(|| v["action"].as_str())
+        .or_else(|| v["name"].as_str())?
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let args = if v["args"].is_object() {
+        v["args"].clone()
+    } else if v["arguments"].is_object() {
+        v["arguments"].clone()
+    } else {
+        serde_json::json!({})
+    };
+    Some(ToolCall { name, arguments: args })
+}
+
 /// 3-tier parse: fenced ```json block -> first {...} -> none.
 #[allow(dead_code)]
 pub fn parse_action(text: &str) -> Option<Suggestion> {

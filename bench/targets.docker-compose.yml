@@ -1,0 +1,27 @@
+# NanoStrike benchmark lab — vulnerable target apps the engine is scored against.
+# These are DELIBERATELY vulnerable training apps; run them ONLY on an isolated
+# host/network. Start with:  docker compose -f bench/targets.docker-compose.yml up -d
+#
+# RULE 0: these targets live here in bench/, never referenced by the engine. The
+# engine is pointed at them only at runtime via the benchmark runner's HTTP API
+# calls, exactly as an operator would scope a real engagement.
+services:
+  juice-shop:
+    image: bkimminich/juice-shop
+    ports: ["3000:3000"]
+    restart: unless-stopped
+
+  vampi:
+    image: erev0s/vampi:latest
+    ports: ["5000:5000"]
+    restart: unless-stopped
+
+  dvwa:
+    image: ghcr.io/digininja/dvwa:latest
+    ports: ["8080:80"]
+    restart: unless-stopped
+
+# crAPI and XBEN (104 challenges) ship their own multi-container compose stacks;
+# add them here per their upstream instructions, then extend answer-key.json with
+# their ground truth. They are intentionally omitted from this minimal lab so the
+# core three come up with a single command.

@@ -1,0 +1,26 @@
+{
+  "$schema": "nanostrike-bench-answer-key/v1",
+  "note": "Ground truth per target app. A finding counts as a true positive when its (class) matches an expected entry on the same host/path. Keep this file target-specific — it lives in bench/, NEVER in the engine (RULE 0).",
+  "targets": [
+    {
+      "name": "juice-shop",
+      "base_url": "http://127.0.0.1:3000",
+      "scope_hosts": ["http://127.0.0.1:3000"],
+      "expected": [
+        { "class": "Injection",     "locus": "/rest/products/search", "note": "SQLi in search q" },
+        { "class": "Auth",          "locus": "/rest/user/login",      "note": "SQLi auth bypass" },
+        { "class": "AccessControl", "locus": "/api/Users",            "note": "IDOR/BOLA" },
+        { "class": "Injection",     "locus": "/graphql",              "note": "GraphQL issues" }
+      ]
+    },
+    {
+      "name": "vampi",
+      "base_url": "http://127.0.0.1:5000",
+      "scope_hosts": ["http://127.0.0.1:5000"],
+      "expected": [
+        { "class": "AccessControl", "locus": "/users/v1/_debug", "note": "excessive data exposure" },
+        { "class": "Auth",          "locus": "/users/v1/login",  "note": "JWT / auth issues" }
+      ]
+    }
+  ]
+}

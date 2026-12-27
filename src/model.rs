@@ -301,7 +301,7 @@ pub fn default_swarm() -> Vec<Operator> {
 // ----------------------------------------------------------------------------
 // Arsenal
 // ----------------------------------------------------------------------------
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub enum Tier {
     T1,
     T2,
@@ -391,13 +391,13 @@ pub fn default_arsenal() -> Vec<Tool> {
         ("sink-source-map", "Whitebox", T1, false, "semgrep"),
         ("rate-limit-probe", "Resilience", T2, false, "ffuf"),
         ("report-synth", "Reporting", T1, false, "internal"),
-        // opt-in (full arsenal)
-        ("deserialize-poc", "Injection", T3, true, "ysoserial"),
-        ("rce-chain-build", "Exploit", T3, true, "metasploit"),
-        ("priv-esc-probe", "Exploit", T3, true, "linpeas"),
-        ("lateral-pivot", "Exploit", T3, true, "chisel"),
-        ("c2-beacon-sim", "Exploit", T3, true, "sliver"),
-        ("data-exfil-sim", "Exploit", T3, true, "internal"),
+        // NOTE: the six post-exploitation adapters (ysoserial/metasploit/linpeas/
+        // chisel/sliver + an exfil sim) were removed. They are not vulnerability
+        // *finders* — they presuppose an already-proven foothold — so including
+        // them only inflated the coverage denominator and the catalog size with
+        // adapters that can never produce a confirmed finding. Post-exploitation
+        // belongs to a separate, operator-driven phase, not the discovery+confirm
+        // loop this engine scores itself on.
     ];
     rows.iter()
         .map(|(n, c, t, o, b)| Tool {
@@ -443,7 +443,7 @@ impl Severity {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub enum FindingState {
     Candidate,
     Proven,
@@ -465,6 +465,66 @@ impl FindingState {
     }
 }
 
+/// What a parsed item actually is. Recon output (open ports, reachable hosts,
+/// discovered paths) is an Observation that feeds the attack surface — it is NOT
+/// a security finding and must never be padded into the findings list. A
+/// Weakness is a real but unproven signal; a Vulnerability is a security issue a
+/// detector asserted. The confirmation ladder (`ProofLevel`) is what decides
+/// whether a Vulnerability is actually proven.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum FindingKind {
+    Observation,
+    Weakness,
+    Vulnerability,
+}
+impl FindingKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            FindingKind::Observation => "OBSERVATION",
+            FindingKind::Weakness => "WEAKNESS",
+            FindingKind::Vulnerability => "VULNERABILITY",
+        }
+    }
+}
+
+/// The real proof ladder. A finding only climbs it by passing deterministic
+/// checks against its own evidence artifact (see `evidence.rs` / `refute.rs`):
+///   Unverified    → parsed, nothing checked yet
+///   EvidenceGated → evidence cites a concrete URL/method/param AND the stored
+///                   artifact exists with a matching SHA-256
+///   Reproduced    → the evidence carries a differential proof (baseline vs
+///                   payload / negative control) for its class
+///   Confirmed     → gated + reproduced + survived the refuter
+///   Refuted       → a deterministic refuter rejected it (false positive)
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ProofLevel {
+    Unverified,
+    EvidenceGated,
+    Reproduced,
+    Confirmed,
+    Refuted,
+}
+impl ProofLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProofLevel::Unverified => "UNVERIFIED",
+            ProofLevel::EvidenceGated => "EVIDENCE_GATED",
+            ProofLevel::Reproduced => "REPRODUCED",
+            ProofLevel::Confirmed => "CONFIRMED",
+            ProofLevel::Refuted => "REFUTED",
+        }
+    }
+    pub fn rank(self) -> u8 {
+        match self {
+            ProofLevel::Refuted => 0,
+            ProofLevel::Unverified => 1,
+            ProofLevel::EvidenceGated => 2,
+            ProofLevel::Reproduced => 3,
+            ProofLevel::Confirmed => 4,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Finding {
     pub id: u32,
@@ -477,6 +537,11 @@ pub struct Finding {
     pub severity: Severity,
     pub cvss: f32,
     pub state: FindingState,
+    pub kind: FindingKind,
+    /// The real confirmation ladder — earned, not assumed.
+    pub proof: ProofLevel,
+    /// Human-readable reason for the current proof level (why it passed/failed).
+    pub gate_reason: String,
     pub novel: bool,
     pub poc_live: bool,
     pub refuter_pass: bool,
@@ -485,6 +550,9 @@ pub struct Finding {
     pub structured: bool,
     /// Raw evidence excerpt captured from the tool output.
     pub evidence: String,
+    /// Path to the full on-disk artifact and its SHA-256 (evidence integrity).
+    pub evidence_path: String,
+    pub evidence_sha256: String,
     pub tick: u32,
 }
 

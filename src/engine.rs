@@ -14,7 +14,7 @@
 //! There is no RNG anywhere in this module.
 
 use crate::model::*;
-use crate::{cvss, recon};
+use crate::{cvss, evidence, novelty, recon, refute};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -78,6 +78,10 @@ pub struct Engine {
     pub findings: Vec<Finding>,
     pub next_finding_id: u32,
     pub evidence_items: u32,
+    /// Recon/discovery output (open ports, reachable hosts, discovered paths).
+    /// These are NOT security findings — they feed the attack surface and were
+    /// previously padded into the findings list, inflating counts.
+    pub observations: Vec<Observation>,
 
     // Benchmark
     pub corpora: Vec<Corpus>,
@@ -95,6 +99,11 @@ pub struct Engine {
     pub plan: Vec<String>,
     pub plan_rationale: String,
     pub exec_feed: Vec<ExecRecord>,
+    /// A single targeted action the AI agent chose for the next tick: (tool
+    /// name, concrete target URL/host). Consumed once by `select_combo`, so the
+    /// agent steers the FSM toward a specific endpoint instead of only a bare
+    /// host — without a second, racy execution path. `None` ⇒ deterministic sweep.
+    pub agent_next: Option<(String, String)>,
 
     // Private
     carry_finding: Option<u32>,
@@ -108,6 +117,16 @@ pub struct ExecRecord {
     pub ok: bool,
     pub bytes: usize,
     pub preview: String,
+    pub tick: u32,
+}
+
+/// A recon/discovery observation (not a security finding).
+#[derive(Clone)]
+pub struct Observation {
+    pub tool: &'static str,
+    pub host: String,
+    pub title: String,
+    pub evidence: String,
     pub tick: u32,
 }
 
@@ -138,6 +157,7 @@ impl Engine {
             findings: vec![],
             next_finding_id: 1,
             evidence_items: 0,
+            observations: vec![],
             corpora: default_corpora(),
             verify_green: None,
             log: vec![],
@@ -149,6 +169,7 @@ impl Engine {
             plan: vec![],
             plan_rationale: String::new(),
             exec_feed: vec![],
+            agent_next: None,
             carry_finding: None,
             seq: 0,
         }
@@ -400,13 +421,11 @@ impl Engine {
                 }
             }
             Node::Sanitize => {
-                self.log(
-                    5,
-                    LogKind::Info,
-                    "Output sanitized — prompt-injection filter passed",
-                );
-                // Findings only ever come from real tool output (finish_exec →
-                // ingest_findings). Here we just promote the next real candidate.
+                // Honest: the raw artifact is already captured on disk. Model-
+                // facing prompt-injection neutralisation happens where tool text
+                // actually reaches the model (agent::sanitize_tool_text); this
+                // node simply advances the next real candidate into confirmation.
+                self.log(5, LogKind::Info, "Tool output captured — entering confirmation");
                 self.carry_next_candidate();
                 Node::StoreEvidence
             }
@@ -423,10 +442,61 @@ impl Engine {
             }
             Node::GwProven => {
                 if let Some(fid) = self.carry_finding {
+                    // REAL confirmation: run the evidence gate, then the
+                    // deterministic refuter. A finding is promoted to Proven only
+                    // if it cites a concrete locus, its artifact verifies by
+                    // SHA-256, AND it carries a class-appropriate differential that
+                    // survives refutation. Otherwise it is discarded as unproven —
+                    // no finding is rubber-stamped any more.
+                    let (gate_pass, gate_reason, verdict_confirmed, verdict_reproduced, verdict_reason) = {
+                        let f = self.findings.iter().find(|f| f.id == fid).unwrap();
+                        let g = evidence::gate(f);
+                        if g.passed {
+                            let v = refute::review(f);
+                            (true, g.reason, v.confirmed, v.reproduced, v.reason)
+                        } else {
+                            (false, g.reason, false, false, String::new())
+                        }
+                    };
                     if let Some(f) = self.findings.iter_mut().find(|f| f.id == fid) {
-                        f.state = FindingState::Proven;
+                        if !gate_pass {
+                            f.proof = ProofLevel::Unverified;
+                            f.state = FindingState::Discarded;
+                            f.gate_reason = format!("evidence gate failed: {gate_reason}");
+                            f.poc_live = false;
+                            f.refuter_pass = false;
+                        } else if verdict_confirmed {
+                            f.proof = ProofLevel::Confirmed;
+                            f.state = FindingState::Proven;
+                            f.gate_reason = format!("{gate_reason} · {verdict_reason}");
+                            f.poc_live = true;
+                            f.refuter_pass = true;
+                        } else if verdict_reproduced {
+                            f.proof = ProofLevel::Reproduced;
+                            f.state = FindingState::Proven;
+                            f.gate_reason = format!("{gate_reason} · {verdict_reason}");
+                            f.poc_live = true;
+                            f.refuter_pass = false;
+                        } else {
+                            // Gated but refuted → not a confirmed vulnerability.
+                            f.proof = ProofLevel::Refuted;
+                            f.state = FindingState::Discarded;
+                            f.gate_reason = format!("{gate_reason} · {verdict_reason}");
+                            f.poc_live = false;
+                            f.refuter_pass = false;
+                        }
                     }
-                    Node::Adjudicate
+                    if gate_pass && (verdict_confirmed || verdict_reproduced) {
+                        Node::Adjudicate
+                    } else {
+                        let (title, reason) = {
+                            let f = self.findings.iter().find(|f| f.id == fid).unwrap();
+                            (f.title.clone(), f.gate_reason.clone())
+                        };
+                        self.log(6, LogKind::Warn, format!("Discarded unproven: {title} — {reason}"));
+                        self.carry_finding = None;
+                        Node::UpdateRisk
+                    }
                 } else {
                     Node::UpdateRisk
                 }
@@ -447,35 +517,44 @@ impl Engine {
             }
             Node::Disclosure => {
                 if let Some(fid) = self.carry_finding {
-                    // Real: novelty = first (category,host) seen; CVSS computed;
-                    // poc/refuter derived from real signal quality.
-                    let prior = self.findings.iter().filter(|f| f.id != fid).any(|f| {
+                    // Only findings that actually passed the gate+refuter reach
+                    // here. CVSS is computed from the class/severity. Novelty is
+                    // honest: a finding citing a public advisory id (CVE/GHSA) is
+                    // KNOWN, never auto-"novel"; a web finding on a custom app
+                    // gets a dedupe-only hint and is never labelled novel on its
+                    // own. (Full OSV corroboration lives in novelty.rs and runs
+                    // off-lock — never a network call under the engine mutex.)
+                    let same_before = self.findings.iter().filter(|f| f.id != fid).any(|f| {
                         let same = self.findings.iter().find(|x| x.id == fid);
                         same.map(|s| s.category == f.category && s.host == f.host)
                             .unwrap_or(false)
                     });
-                    if let Some(f) = self.findings.iter_mut().find(|f| f.id == fid) {
-                        f.novel = !prior;
-                        f.poc_live = f.structured;
-                        f.refuter_pass = f.structured && !f.evidence.trim().is_empty();
-                        let cvss = if f.structured {
-                            cvss::representative_for_band(f.severity.label())
+                    let summary = {
+                        if let Some(f) = self.findings.iter_mut().find(|f| f.id == fid) {
+                            let has_advisory = novelty::advisory_id(&f.evidence).is_some();
+                            // Known public advisory ⇒ not novel. Otherwise novelty
+                            // is merely "first of its (class,host) this run" — a
+                            // dedupe signal, not a real-world novelty claim.
+                            f.novel = !has_advisory && !same_before;
+                            // poc_live / refuter_pass were set by the real
+                            // confirmation in GwProven — do NOT overwrite them.
+                            let cvss = cvss::representative_for_band(f.severity.label());
+                            f.cvss = cvss as f32;
+                            f.state = FindingState::Disclosed;
+                            Some(format!(
+                                "Disclosure — CVSS {:.1} ({}) proof={} novel={}: {}",
+                                cvss,
+                                f.severity.label(),
+                                f.proof.label(),
+                                f.novel,
+                                f.title
+                            ))
                         } else {
-                            let s = cvss::base_score(&cvss::vector_for_category(&f.category));
-                            f.severity = Severity::from_cvss(s as f32);
-                            s
-                        };
-                        f.cvss = cvss as f32;
-                        f.state = FindingState::Disclosed;
-                        let (title, sev) = (f.title.clone(), f.severity.label());
-                        self.log(
-                            6,
-                            LogKind::Good,
-                            format!(
-                                "Disclosure — CVSS {:.1} ({}) novel={}: {}",
-                                cvss, sev, !prior, title
-                            ),
-                        );
+                            None
+                        }
+                    };
+                    if let Some(msg) = summary {
+                        self.log(6, LogKind::Good, msg);
                     }
                 }
                 Node::DraftReport
@@ -658,6 +737,18 @@ impl Engine {
             self.pending_scope_host = "unknown".into();
             return;
         }
+        // Highest priority: a targeted action the AI agent chose (tool + a
+        // concrete endpoint). One-shot — consumed here. The target becomes the
+        // "host" dispatched to the adapter, which tests that exact URL.
+        if let Some((tool, target)) = self.agent_next.take() {
+            if let Some(ti) = self.arsenal.iter().position(|t| t.name == tool) {
+                if !self.covered.contains(&(ti, target.clone())) {
+                    self.selected_tool = ti;
+                    self.pending_scope_host = target;
+                    return;
+                }
+            }
+        }
         let mut uncovered: Vec<(usize, String)> = Vec::new();
         for &ti in &tools {
             for h in &self.eng.scope_hosts {
@@ -739,6 +830,20 @@ impl Engine {
         self.findings
             .iter()
             .filter(|f| f.state == FindingState::Reported)
+            .count()
+    }
+    /// Findings that earned the top of the proof ladder (gate + reproduce +
+    /// refuter clean). This is the number worth publishing as "confirmed".
+    pub fn confirmed(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.proof == ProofLevel::Confirmed)
+            .count()
+    }
+    pub fn discarded_unproven(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.state == FindingState::Discarded)
             .count()
     }
     pub fn critical_highs(&self) -> usize {
@@ -826,8 +931,10 @@ impl Engine {
                 json!({
                     "id": f.id, "title": f.title, "host": f.host, "operator": f.operator, "tool": f.tool,
                     "category": f.category, "severity": f.severity.label(), "cvss": f.cvss, "state": f.state.label(),
+                    "kind": f.kind.label(), "proof": f.proof.label(), "gate_reason": f.gate_reason,
                     "novel": f.novel, "poc_live": f.poc_live, "refuter_pass": f.refuter_pass,
-                    "structured": f.structured, "evidence": f.evidence, "tick": f.tick,
+                    "structured": f.structured, "evidence": f.evidence,
+                    "evidence_path": f.evidence_path, "evidence_sha256": f.evidence_sha256, "tick": f.tick,
                 })
             })
             .collect();
@@ -859,6 +966,15 @@ impl Engine {
             .take(12)
             .rev()
             .map(|t| json!({ "ok": t.ok, "mode": t.mode, "response": t.response, "latency_ms": t.latency_ms, "model": t.model }))
+            .collect();
+
+        let observations: Vec<Value> = self
+            .observations
+            .iter()
+            .rev()
+            .take(40)
+            .rev()
+            .map(|o| json!({ "tool": o.tool, "host": o.host, "title": o.title, "evidence": o.evidence, "tick": o.tick }))
             .collect();
 
         let probes: Vec<Value> = self
@@ -903,7 +1019,10 @@ impl Engine {
                 "fleet_risk": self.fleet_risk(), "reported": self.reported(), "critical_highs": self.critical_highs(),
                 "burned": self.burned(), "evidence_items": self.evidence_items,
                 "tool_execs": self.tool_execs, "llm_calls": self.llm_calls, "llm_fallbacks": self.llm_fallbacks,
+                "confirmed": self.confirmed(), "discarded_unproven": self.discarded_unproven(),
+                "observations": self.observations.len(),
             },
+            "observations": observations,
             "recon": {
                 "langs": self.recon.langs, "attack_surface": self.recon.attack_surface,
                 "graph_nodes": self.recon.graph_nodes, "graph_edges": self.recon.graph_edges, "param_splits": self.recon.param_splits,
@@ -969,6 +1088,104 @@ impl Engine {
         self.log(3, LogKind::Gate, "LLM planner updated tool priorities");
     }
 
+    /// Record the agent's chosen next action (a tool + a concrete target the FSM
+    /// will dispatch next). Logged so the War Room shows the agent reasoning.
+    pub fn set_agent_action(&mut self, tool: String, target: String, rationale: &str) {
+        self.log(
+            3,
+            LogKind::Gate,
+            format!("AI agent → {tool} on {target}{}", if rationale.is_empty() { String::new() } else { format!(" · {rationale}") }),
+        );
+        self.agent_next = Some((tool, target));
+    }
+
+    /// A rich, structured context the AI agent actually reasons over — the real
+    /// attack surface it has discovered, recent tool results, current findings
+    /// with their PROOF level, and open leads. This is what replaces the old
+    /// one-line status string the planner used to send.
+    pub fn agent_context(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "Target: {} | in-scope: {}\n",
+            self.eng.target_name,
+            self.eng.scope_hosts.join(", ")
+        ));
+        s.push_str(&format!(
+            "Coverage {:.0}% ({}/{} tool×host combos) · confirmed {} · reported {} · discarded(unproven) {} · observations {}\n",
+            self.coverage_frac() * 100.0,
+            self.covered.len(),
+            self.coverage_target(),
+            self.confirmed(),
+            self.reported(),
+            self.discarded_unproven(),
+            self.observations.len(),
+        ));
+        // Discovered endpoints (attack surface the crawl observed).
+        let surface: Vec<String> = self
+            .recon
+            .nodes
+            .iter()
+            .filter(|n| !n.root)
+            .take(25)
+            .map(|n| format!("{}{}", n.host, n.label))
+            .collect();
+        if !surface.is_empty() {
+            s.push_str("Discovered endpoints:\n");
+            for e in &surface {
+                s.push_str(&format!("  - {e}\n"));
+            }
+        }
+        // Recent tool runs (what just happened).
+        let recent: Vec<String> = self
+            .exec_feed
+            .iter()
+            .rev()
+            .take(6)
+            .map(|r| {
+                format!(
+                    "  - {} on {} [{}]: {}",
+                    r.tool,
+                    r.host,
+                    if r.ok { "ok" } else { "fail" },
+                    r.preview.chars().take(100).collect::<String>()
+                )
+            })
+            .collect();
+        if !recent.is_empty() {
+            s.push_str("Recent tool results:\n");
+            for r in recent.iter().rev() {
+                s.push_str(r);
+                s.push('\n');
+            }
+        }
+        // Current findings with proof level.
+        let finds: Vec<String> = self
+            .findings
+            .iter()
+            .rev()
+            .take(10)
+            .map(|f| {
+                format!(
+                    "  - #{} {} [{}] {} proof={} on {}",
+                    f.id,
+                    f.title.chars().take(70).collect::<String>(),
+                    f.severity.label(),
+                    f.kind.label(),
+                    f.proof.label(),
+                    f.host
+                )
+            })
+            .collect();
+        if !finds.is_empty() {
+            s.push_str("Findings so far:\n");
+            for f in finds.iter().rev() {
+                s.push_str(f);
+                s.push('\n');
+            }
+        }
+        s
+    }
+
     pub fn exec_job(&self) -> Option<PendingExec> {
         if self.run == RunState::Executing {
             self.pending_exec.clone()
@@ -978,14 +1195,14 @@ impl Engine {
     }
 
     /// Resume the loop after a real container job finishes, ingesting findings.
-    pub fn finish_exec(&mut self, job: PendingExec, result: Result<String, String>) {
+    pub fn finish_exec(&mut self, job: PendingExec, result: Result<crate::arsenal::ToolOutput, String>) {
         self.tool_execs += 1;
         self.arsenal[job.tool_idx].runs += 1;
         self.covered.insert((job.tool_idx, job.host.clone()));
 
-        let (ok, text) = match result {
-            Ok(o) => (true, o),
-            Err(e) => (false, format!("[error] {e}")),
+        let (ok, text, ev_path, ev_sha) = match result {
+            Ok(o) => (o.success, o.text(), o.full_path, o.sha256),
+            Err(e) => (false, format!("[error] {e}"), String::new(), String::new()),
         };
         let bytes = text.len();
         let preview: String = text
@@ -1010,11 +1227,25 @@ impl Engine {
             self.exec_feed.drain(0..d);
         }
 
-        // Persist the raw evidence artifact (non-fatal).
-        self.persist_evidence(&job, &text);
+        // The full artifact was already persisted by the arsenal driver (with a
+        // SHA-256 the evidence gate verifies). Keep the legacy tick-named copy
+        // only as a fallback when the driver could not write one.
+        if ev_path.trim().is_empty() {
+            self.persist_evidence(&job, &text);
+        }
 
         if ok {
-            let n = self.ingest_findings(&job, &text);
+            let n = self.ingest_findings(&job, &text, &ev_path, &ev_sha);
+            if n == 0 && !has_parser(job.binary) {
+                self.log(
+                    5,
+                    LogKind::Info,
+                    format!(
+                        "adapter {} ({}) has no dedicated parser — recorded as evidence only, 0 findings (honest)",
+                        job.tool_name, job.binary
+                    ),
+                );
+            }
             self.log(
                 5,
                 if n > 0 { LogKind::Good } else { LogKind::Info },
@@ -1068,21 +1299,29 @@ impl Engine {
             "# Advisory — Finding #{id}: {title}\n\n\
              - **Target:** {client} / {target}\n\
              - **Host:** {host}\n\
-             - **Category:** {cat}\n\
+             - **Category:** {cat} · **Kind:** {kind}\n\
              - **Severity:** {sev} (CVSS {cvss:.1})\n\
+             - **Proof level:** {proof} — {reason}\n\
              - **Detected by:** {tool} (operator {op})\n\
              - **Novel:** {novel} · **PoC reproduced:** {poc} · **Refuter pass:** {ref}\n\
              - **Authorized by:** {auth}\n\n\
              ## Evidence\n\n```\n{ev}\n```\n\n\
-             _Generated by NanoStrike at tick {tick}. Authorized engagement only._\n",
+             ## Evidence integrity\n\n\
+             - **Artifact:** {epath}\n\
+             - **SHA-256:** {esha}\n\n\
+             _Generated by NanoStrike at tick {tick}. Proof earned by the evidence \
+             gate + deterministic refuter (not assumed). Authorized engagement only._\n",
             id = f.id,
             title = f.title,
             client = self.eng.client,
             target = self.eng.target_name,
             host = f.host,
             cat = f.category,
+            kind = f.kind.label(),
             sev = f.severity.label(),
             cvss = f.cvss,
+            proof = f.proof.label(),
+            reason = if f.gate_reason.is_empty() { "—" } else { &f.gate_reason },
             tool = f.tool,
             op = f.operator,
             novel = f.novel,
@@ -1094,6 +1333,8 @@ impl Engine {
                 &self.eng.authorized_by
             },
             ev = f.evidence,
+            epath = if f.evidence_path.is_empty() { "(not persisted)" } else { &f.evidence_path },
+            esha = if f.evidence_sha256.is_empty() { "(none)" } else { &f.evidence_sha256 },
             tick = f.tick,
         );
         let _ = std::fs::write(dir.join(format!("finding-{fid}.md")), md);
@@ -1101,10 +1342,71 @@ impl Engine {
 
     /// Parse real tool output into findings. Public so the benchmark can grade
     /// the exact same detection logic against fixture outputs.
-    pub fn ingest_findings(&mut self, job: &PendingExec, output: &str) -> usize {
+    ///
+    /// `evidence_path`/`evidence_sha` locate the full on-disk artifact so the
+    /// evidence gate can later verify integrity. Recon/discovery output is routed
+    /// to `observations` (attack surface), never padded into findings. There is
+    /// NO per-run cap — every real finding is kept — and findings are deduped on
+    /// (host, class, locus) so the same issue is not counted twice.
+    pub fn ingest_findings(
+        &mut self,
+        job: &PendingExec,
+        output: &str,
+        evidence_path: &str,
+        evidence_sha: &str,
+    ) -> usize {
         let parsed = parse_tool_output(job.binary, job.tool_name, job.category, output);
         let mut created = 0usize;
-        for p in parsed.into_iter().take(10) {
+        for p in parsed.into_iter() {
+            // Classify: recon/discovery/info → observation; generic keyword
+            // signal → weakness; a structured detector assertion → vulnerability.
+            let kind = if matches!(p.category.as_str(), "Recon" | "Discovery")
+                || p.severity == Severity::Info
+            {
+                FindingKind::Observation
+            } else if !p.structured {
+                FindingKind::Weakness
+            } else {
+                FindingKind::Vulnerability
+            };
+
+            if kind == FindingKind::Observation {
+                if self.observations.len() < 2000 {
+                    self.observations.push(Observation {
+                        tool: job.tool_name,
+                        host: job.host.clone(),
+                        title: p.title,
+                        evidence: p.evidence,
+                        tick: self.tick,
+                    });
+                }
+                continue;
+            }
+
+            // Dedupe on (host, class, locus). Locus = a short normalized key from
+            // the evidence/title so the same issue from two runs collapses.
+            let locus: String = p
+                .evidence
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .take(120)
+                .collect::<String>()
+                .to_lowercase();
+            let dup = self.findings.iter().any(|f| {
+                f.host == job.host
+                    && f.category == p.category
+                    && f.evidence
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .take(120)
+                        .collect::<String>()
+                        .to_lowercase()
+                        == locus
+            });
+            if dup {
+                continue;
+            }
+
             let id = self.next_finding_id;
             self.next_finding_id += 1;
             self.findings.push(Finding {
@@ -1117,11 +1419,16 @@ impl Engine {
                 severity: p.severity,
                 cvss: 0.0,
                 state: FindingState::Candidate,
+                kind,
+                proof: ProofLevel::Unverified,
+                gate_reason: String::new(),
                 novel: false,
                 poc_live: false,
                 refuter_pass: false,
                 structured: p.structured,
                 evidence: p.evidence,
+                evidence_path: evidence_path.to_string(),
+                evidence_sha256: evidence_sha.to_string(),
                 tick: self.tick,
             });
             created += 1;
@@ -1130,8 +1437,16 @@ impl Engine {
     }
 
     /// Ingest findings from a direct `/api/exec` container run. Real output only —
-    /// same parser as the autonomous loop.
-    pub fn ingest_external(&mut self, tool: &str, host: &str, output: &str) -> usize {
+    /// same parser as the autonomous loop. `evidence_path`/`evidence_sha` locate
+    /// the persisted artifact (from the arsenal driver) for the evidence gate.
+    pub fn ingest_external(
+        &mut self,
+        tool: &str,
+        host: &str,
+        output: &str,
+        evidence_path: &str,
+        evidence_sha: &str,
+    ) -> usize {
         let (idx, binary, category, name) = match self
             .arsenal
             .iter()
@@ -1152,8 +1467,10 @@ impl Engine {
         };
         self.arsenal[idx].runs += 1;
         self.covered.insert((idx, host.to_string()));
-        self.persist_evidence(&job, output);
-        self.ingest_findings(&job, output)
+        if evidence_path.trim().is_empty() {
+            self.persist_evidence(&job, output);
+        }
+        self.ingest_findings(&job, output, evidence_path, evidence_sha)
     }
 
     fn carry_next_candidate(&mut self) {
@@ -1559,28 +1876,49 @@ pub fn parse_tool_output(
             }
         }
         _ => {
-            // Generic signal scan for any other adapter.
-            if low.contains("vulnerab") || low.contains("injectable") || low.contains("exploit") {
-                let ev: String = output
-                    .lines()
-                    .filter(|l| {
-                        let x = l.to_lowercase();
-                        x.contains("vulnerab") || x.contains("inject") || x.contains("exploit")
-                    })
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                out.push(ParsedFinding {
-                    title: format!("{}: potential vulnerability signalled", tool),
-                    category: category.to_string(),
-                    severity: Severity::Medium,
-                    structured: false, // generic keyword match → weaker signal
-                    evidence: ev,
-                });
-            }
+            // No explicit parser for this binary. The old code ran a catch-all
+            // keyword scan here ("vulnerab"/"injectable"/"exploit"), which fired
+            // on curl bodies, katana output and even the adapter's own stub
+            // messages — fabricating findings from noise. A binary with no
+            // dedicated parser now yields ZERO findings; the caller logs that it
+            // was unparsed so coverage is reported honestly, never padded.
+            let _ = low;
         }
     }
     out
+}
+
+/// Whether `parse_tool_output` has a dedicated parser for this binary. Used by
+/// the caller to log honestly when an adapter ran but nothing could be parsed
+/// (as opposed to running the discredited catch-all keyword scan).
+pub fn has_parser(binary: &str) -> bool {
+    matches!(
+        binary,
+        "nuclei"
+            | "nmap"
+            | "httpx"
+            | "sslscan"
+            | "sqlmap"
+            | "dalfox"
+            | "trufflehog"
+            | "semgrep"
+            | "grype"
+            | "ffuf"
+            | "commix"
+            | "lfi-probe"
+            | "upload-probe"
+            | "csrf-audit"
+            | "session-audit"
+            | "brute-probe"
+            | "domxss-probe"
+            | "api-inject-probe"
+            | "nosqli-probe"
+            | "jwt-tamper"
+            | "idor-probe"
+            | "filter-bypass"
+            | "graphql-probe"
+            | "api-exposure-probe"
+    )
 }
 
 #[cfg(test)]
@@ -1608,14 +1946,14 @@ mod direct_execution_tests {
     }
 
     #[test]
-    fn tier3_opt_in_tool_dispatches_without_any_gate() {
+    fn tier3_tool_dispatches_without_any_gate() {
         let mut engine = Engine::new(Engagement::default());
         engine.run = RunState::Running;
         engine.selected_tool = engine
             .arsenal
             .iter()
-            .position(|t| t.tier == Tier::T3 && t.opt_in)
-            .unwrap();
+            .position(|t| t.tier == Tier::T3)
+            .expect("catalog has a Tier-3 adapter");
         engine.pending_scope_host = "unlisted-host".into();
 
         assert_eq!(engine.transition(Node::ExecTool), Node::ExecTool);
@@ -1624,6 +1962,54 @@ mod direct_execution_tests {
             .pending_exec
             .expect("direct dispatch must create a real job");
         assert_eq!(job.host, "unlisted-host");
-        assert!(engine.arsenal[job.tool_idx].opt_in);
+        assert_eq!(engine.arsenal[job.tool_idx].tier, Tier::T3);
+    }
+
+    #[test]
+    fn agent_targeted_action_is_selected_first() {
+        let mut engine = Engine::new(Engagement::default());
+        let tool = engine.arsenal[5].name.to_string();
+        engine.set_agent_action(tool.clone(), "https://h/api/x?id=1".into(), "probe the id param");
+        engine.select_combo();
+        assert_eq!(engine.arsenal[engine.selected_tool].name, tool);
+        assert_eq!(engine.pending_scope_host, "https://h/api/x?id=1");
+        // One-shot: consumed.
+        assert!(engine.agent_next.is_none());
+    }
+
+    #[test]
+    fn unproven_candidate_is_not_rubber_stamped() {
+        // A finding whose evidence has no locus and no artifact must NOT reach
+        // Proven — the old pipeline promoted everything unconditionally.
+        let mut engine = Engine::new(Engagement::default());
+        engine.run = RunState::Running;
+        engine.findings.push(Finding {
+            id: 1,
+            title: "weak signal".into(),
+            host: "h".into(),
+            operator: "OP",
+            tool: "x",
+            category: "Injection".into(),
+            severity: Severity::Medium,
+            cvss: 0.0,
+            state: FindingState::Candidate,
+            kind: FindingKind::Vulnerability,
+            proof: ProofLevel::Unverified,
+            gate_reason: String::new(),
+            novel: false,
+            poc_live: false,
+            refuter_pass: false,
+            structured: false,
+            evidence: "possible issue".into(),
+            evidence_path: String::new(),
+            evidence_sha256: String::new(),
+            tick: 0,
+        });
+        engine.carry_finding = Some(1);
+        let next = engine.transition(Node::GwProven);
+        assert_eq!(next, Node::UpdateRisk, "unproven finding must skip disclosure");
+        let f = &engine.findings[0];
+        assert_eq!(f.state, FindingState::Discarded);
+        assert!(!f.poc_live && !f.refuter_pass);
     }
 }
