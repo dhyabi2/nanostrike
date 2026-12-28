@@ -414,7 +414,7 @@ case "$BIN" in
                 ORIGIN="$(printf '%s' "$URL" | sed -E 's#(^[a-zA-Z]+://[^/]+).*#\1#')"
                 # _probe <path>: prints "CODE<TAB>CTYPE" to fd and body to stdout.
                 _hdr=/tmp/ns_wk_h.$$; _bdy=/tmp/ns_wk_b.$$
-                _probe() { curl -sS --max-time 12 -A "$UA" "${CK[@]}" -D "$_hdr" -o "$_bdy" "$1" 2>/dev/null
+                _probe() { curl -sS -k --max-time 12 -A "$UA" "${CK[@]}" -D "$_hdr" -o "$_bdy" "$1" 2>/dev/null
                            _CODE="$(awk 'NR==1{print $2}' "$_hdr" 2>/dev/null)"; _CODE="${_CODE:-000}"
                            _CT="$(grep -i '^content-type:' "$_hdr" 2>/dev/null | head -1 | tr -d '\r' | awk '{print tolower($2)}')"; }
                 case "$ADAPTER" in
@@ -444,7 +444,7 @@ case "$BIN" in
                     _Q='{"query":"query{__schema{queryType{name} types{name}}}"}'
                     _found=0
                     for ep in graphql api/graphql v1/graphql graphql/console graphql/v1 query api/gql; do
-                      curl -sS --max-time 12 -A "$UA" "${CK[@]}" -H 'Content-Type: application/json' -X POST --data "$_Q" -D "$_hdr" -o "$_bdy" "$ORIGIN/$ep" 2>/dev/null
+                      curl -sS -k --max-time 12 -A "$UA" "${CK[@]}" -H 'Content-Type: application/json' -X POST --data "$_Q" -D "$_hdr" -o "$_bdy" "$ORIGIN/$ep" 2>/dev/null
                       _CODE="$(awk 'NR==1{print $2}' "$_hdr" 2>/dev/null)"; _CT="$(grep -i '^content-type:' "$_hdr" 2>/dev/null | head -1 | tr -d '\r' | awk '{print tolower($2)}')"
                       case "$_CT" in *text/html*) continue ;; esac
                       if grep -q '"__schema"\|"queryType"' "$_bdy" 2>/dev/null; then
@@ -513,8 +513,14 @@ case "$BIN" in
                 # past the harness 300s tool-timeout and is HARD-KILLED, losing all
                 # partial results (seen on a LiteSpeed target). `|| true` keeps any
                 # partial output. Same pattern as the other heavy probes.
+                # Precompute the OpenAPI paths UNDER a budget BEFORE the fetch: a
+                # bare $(openapi-paths ...) in the `timeout` argument list expands
+                # FIRST and runs UNBOUNDED (the timeout only wraps api-exposure-probe
+                # once the args are built), so a slow spec fetch could still blow the
+                # harness tool-timeout. Bounding it here closes that hole.
+                OAP="$(timeout "$(abudget)" openapi-paths "$URL" 2>/dev/null || true)"
                 # shellcheck disable=SC2086 — intentional word-split of URL list.
-                timeout "$(abudget)" api-exposure-probe "$URL" $EP $(openapi-paths "$URL" 2>/dev/null) || true ;;
+                timeout "$(abudget)" api-exposure-probe "$URL" $EP $OAP || true ;;
   internal)     echo "[adapter] handled in-harness (no external tool)."; exit 3 ;;
   hydra|ysoserial|metasploit|linpeas|chisel|sliver)
                 # These tools cannot be run meaningfully against a bare target:
@@ -539,6 +545,41 @@ case "$BIN" in
                 fi ;;
   *)            if command -v "$BIN" >/dev/null 2>&1; then "$BIN" "$HOST"; else echo "unknown binary: $BIN"; exit 2; fi ;;
 esac
+_rc=$?   # exit status of the dispatched branch, captured before anything below runs.
+
+# ---------------------------------------------------------------------------
+# Post-dispatch HTTP-liveness honesty. (Root-cause family fix.)
+#
+# A target can complete a TLS handshake (so sslscan/dns succeed) yet drop or
+# reset every HTTP request — a WAF/bot-block, an HTTP-version mismatch, or a
+# datacenter-IP block. curl/httpx/ffuf/headless-chrome then all see HTTP 000
+# (no response), the adapter prints only its banner / "0 findings" / "absent",
+# and the harness records [ok]. That makes an UNREACHABLE target look identical
+# to a CLEAN one — a false clean pass, which RULE 0 forbids ("a check that
+# cannot run must never report a clean pass").
+#
+# So, AFTER the adapter has already run (this gates nothing — dispatch is done,
+# so it is not a RULE 1 approval gate), probe the target's HTTP liveness ONCE.
+# A real status (200/301/401/403/406/503/...) means the server DID answer, so
+# the adapter's own result stands (exit 0). HTTP 000 means the HTTP layer never
+# answered this container at all, so the adapter could not meaningfully test it:
+# report INCONCLUSIVE (exit 3 = honest cannot-run) instead of a clean pass.
+#
+# Transport/third-party adapters do NOT depend on the target's own HTTP layer
+# (DNS, TLS, port scan, archive lookup), so HTTP 000 says nothing about whether
+# they worked — they are exempt. `-k` so a cert-validation quirk is not misread
+# as "dead". 000 is a connection-level failure, independent of the HTTP client,
+# so curl is a reliable liveness oracle here.
+case "$BIN" in
+  dnsx|sslscan|nmap|whois|waybackurls|openssl|subfinder|amass) : ;;
+  *)
+    _lv="$(curl -sS -k -o /dev/null -w '%{http_code}' --max-time 12 -A "$UA" "${CK[@]}" "$URL" 2>/dev/null)"
+    _lv="${_lv:-000}"
+    if [ "$_lv" = "000" ]; then
+      echo "[liveness] target did not answer at the HTTP layer (HTTP 000) — the TLS/DNS layer may be up, but every HTTP request to it failed, so this adapter could NOT actually test the target. Result is INCONCLUSIVE, not a clean pass (possible WAF/bot-block, IP block, or HTTP-version mismatch)." >&2
+      exit 3
+    fi ;;
+esac
 
 # An adapter that dispatched and ran to completion SUCCEEDED, even if its final
 # command was a grep/pipeline that found no match. grep exits 1 on no match, and
@@ -550,4 +591,11 @@ esac
 # 2/3 explicitly and never reach here. Root-cause family fix for every
 # grep-terminated adapter, not one branch. A true infra failure still shows as a
 # tool that produced NO output at all, which the harness flags separately.
+#
+# BUT: a branch that ends in a probe which itself returned an explicit cannot-run
+# code (2/3) WITHOUT calling `exit` (e.g. `domxss-probe "$URL" $GP ;;` where the
+# python probe exits 3) would otherwise be flattened to [ok] by this `exit 0`.
+# Propagate those explicit cannot-run codes so an honest "could not run" from a
+# probe is not silently reported as success. (1 = grep no-match, collapses to ok.)
+case "$_rc" in 2|3) exit "$_rc" ;; esac
 exit 0
