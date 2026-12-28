@@ -260,7 +260,15 @@ async fn main() {
                 let ok = matches!(&res, Ok(Ok(cr)) if !cr.tool_calls.is_empty() || cr.content.trim().chars().count() >= 10);
                 if let Ok(Ok(cr)) = res {
                     let mut applied = false;
-                    if let Some(call) = cr.tool_calls.first() {
+                    // The model may return SEVERAL tool_calls in one response. We
+                    // execute one agent action per tick, but must not let a leading
+                    // Duplicate/Invalid call bury a valid one behind it: taking only
+                    // tool_calls.first() silently dropped the rest, so a valid 2nd
+                    // call was lost and the agent re-proposed it next tick as "not
+                    // yet attempted" — burning ticks. Walk the calls in order and
+                    // apply the FIRST actionable one (Run/Finish); skip over dup/
+                    // invalid calls instead of giving up the whole tick on them.
+                    for call in &cr.tool_calls {
                         let mut a = agent::AgentState::new("", "", 1000);
                         match a.decide(call, &tools, &scope_host) {
                             agent::Decision::Run { tool, target, .. } => {
@@ -276,6 +284,7 @@ async fn main() {
                                     .unwrap()
                                     .set_agent_action(tool, target, &rationale);
                                 applied = true;
+                                break;
                             }
                             agent::Decision::Finish { summary } => {
                                 emit(&st.events, "agent.step",
@@ -287,6 +296,7 @@ async fn main() {
                                 // scan ran until the baseline sweep completed.
                                 st.engine.lock().unwrap().agent_finish(&summary);
                                 applied = true;
+                                break;
                             }
                             agent::Decision::Invalid(why) => {
                                 emit(&st.events, "agent.step",
@@ -296,6 +306,7 @@ async fn main() {
                                     false,
                                     format!("AI agent proposed an invalid action — {why}"),
                                 );
+                                // not actionable — try the next tool_call, if any
                             }
                             agent::Decision::Duplicate(k) => {
                                 emit(&st.events, "agent.step",
@@ -305,6 +316,7 @@ async fn main() {
                                     true,
                                     format!("AI agent repeated a covered action ({k}) — skipped"),
                                 );
+                                // already covered — try the next tool_call, if any
                             }
                         }
                     }
