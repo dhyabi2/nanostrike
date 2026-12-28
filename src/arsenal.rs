@@ -218,6 +218,19 @@ pub async fn run_tool(
     let img = image();
     let mut cmd = Command::new("docker");
     cmd.arg("run").arg("--rm").arg("--network").arg(net_mode());
+    // Give the container a stable name so a timeout can actually STOP it.
+    // kill_on_drop only kills the `docker run` CLI client — the container keeps
+    // running in the daemon, so a long tool (sqlmap, commix) leaks as an orphan
+    // that runs for ages after the harness has moved on. On timeout we
+    // docker-kill this name (and --rm removes it). Root-cause fix for the whole
+    // family of leaked long-running tool containers.
+    static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let cname = format!(
+        "nanostrike-{}-{}",
+        std::process::id(),
+        CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    cmd.arg("--name").arg(&cname);
     // Capabilities the arsenal needs.
     cmd.arg("--cap-add").arg("NET_RAW").arg("--cap-add").arg("NET_ADMIN");
     if std::env::var("NANOSTRIKE_ARSENAL_PRIVILEGED").map(|v| v == "1").unwrap_or(false) {
@@ -301,7 +314,16 @@ pub async fn run_tool(
     let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(format!("docker spawn failed: {e} (is Docker running?)")),
-        Err(_) => return Err(format!("tool timed out after {timeout_secs}s")),
+        Err(_) => {
+            // Stop the container itself — not just the CLI client that kill_on_drop
+            // reaps — so a timed-out tool cannot keep running as an orphan.
+            let _ = tokio::process::Command::new("docker")
+                .arg("kill")
+                .arg(&cname)
+                .output()
+                .await;
+            return Err(format!("tool timed out after {timeout_secs}s"));
+        }
     };
     let duration_ms = started.elapsed().as_millis();
 
