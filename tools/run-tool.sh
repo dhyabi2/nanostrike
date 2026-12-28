@@ -227,7 +227,16 @@ case "$BIN" in
                   -severity low,medium,high,critical \
                   -H "User-Agent: $UA" \
                   -duc -ni -timeout 8 -c 50 -rl 100 ;;
-  ffuf)         WL=/usr/share/seclists/Discovery/Web-Content/common.txt; [ -f "$WL" ] || WL=/usr/local/share/wordlist.txt; ffuf -u "${HOST%/}/FUZZ" -w "$WL" -H "User-Agent: $UA" -mc 200,204,301,302,401,403 -rate 50 -s ;;
+  ffuf)         WL=/usr/share/seclists/Discovery/Web-Content/common.txt; [ -f "$WL" ] || WL=/usr/local/share/wordlist.txt
+                # -ac auto-calibration: ffuf first requests known-nonexistent
+                # paths, learns the server's blanket "denied/not-found" fingerprint
+                # (status+size+words), and filters any match that looks like it.
+                # Without it a server that returns an identical 403 (or 404) error
+                # page for every blocked path — e.g. LiteSpeed/WordPress answering
+                # 403 for .env, .git/*, dotfiles — makes EVERY such path a false
+                # "hit" (-mc includes 401,403 so a genuinely-distinct protected
+                # resource is still reported). Generic; no target-specific data.
+                ffuf -u "${HOST%/}/FUZZ" -w "$WL" -H "User-Agent: $UA" -mc 200,204,301,302,401,403 -ac -rate 50 -s ;;
   sqlmap)       # Discover and test parameters/forms rather than only the bare URL,
                 # spoof a browser UA (the default sqlmap UA is WAF-blocked), and use
                 # a higher-but-still-safe level/risk so cookie/header and OR/time-based
@@ -498,8 +507,14 @@ case "$BIN" in
                 DISC=/tmp/disc_exp.txt
                 NANOSTRIKE_HEADLESS=0 katana_discover "$URL" "$DISC"
                 EP=$(sort -u "$DISC" 2>/dev/null | head -200)
+                # Bound the GET-every-endpoint pass with the remaining adapter
+                # budget: discovery can consume most of the budget, after which an
+                # unbounded fetch of up to 200 endpoints against a slow server runs
+                # past the harness 300s tool-timeout and is HARD-KILLED, losing all
+                # partial results (seen on a LiteSpeed target). `|| true` keeps any
+                # partial output. Same pattern as the other heavy probes.
                 # shellcheck disable=SC2086 — intentional word-split of URL list.
-                api-exposure-probe "$URL" $EP $(openapi-paths "$URL" 2>/dev/null) ;;
+                timeout "$(abudget)" api-exposure-probe "$URL" $EP $(openapi-paths "$URL" 2>/dev/null) || true ;;
   internal)     echo "[adapter] handled in-harness (no external tool)."; exit 3 ;;
   hydra|ysoserial|metasploit|linpeas|chisel|sliver)
                 # These tools cannot be run meaningfully against a bare target:
