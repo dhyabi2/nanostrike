@@ -1173,19 +1173,39 @@ impl Engine {
                 s.push_str(&format!("  - {e}\n"));
             }
         }
-        // Recent tool runs (what just happened).
+        // Done-list: every tool already attempted (latest status wins), so the
+        // model stops re-proposing completed work. Compact — names only.
+        let mut done: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+        for r in self.exec_feed.iter() {
+            done.insert(r.tool.to_string(), r.ok);
+        }
+        if !done.is_empty() {
+            let items: Vec<String> = done
+                .iter()
+                .map(|(t, ok)| if *ok { t.clone() } else { format!("{t}(failed)") })
+                .collect();
+            s.push_str("Already attempted (do NOT repeat these — pick something else):\n  ");
+            s.push_str(&items.join(", "));
+            s.push('\n');
+        }
+        // Recent tool runs WITH their actual output (not just a banner), so the
+        // model can reason about results and move toward confirmation.
         let recent: Vec<String> = self
             .exec_feed
             .iter()
             .rev()
-            .take(6)
+            .take(10)
             .map(|r| {
                 format!(
                     "  - {} on {} [{}]: {}",
                     r.tool,
                     r.host,
                     if r.ok { "ok" } else { "fail" },
-                    r.preview.chars().take(100).collect::<String>()
+                    if r.preview.is_empty() {
+                        "(no substantive output)".to_string()
+                    } else {
+                        r.preview.chars().take(400).collect::<String>()
+                    }
                 )
             })
             .collect();
@@ -1243,15 +1263,24 @@ impl Engine {
             Err(e) => (false, format!("[error] {e}"), String::new(), String::new()),
         };
         let bytes = text.len();
-        let preview: String = text
+        // Keep a SUBSTANTIVE preview for the agent: drop the arsenal banner
+        // ("== ... ==") and discovery-count noise so the model sees actual tool
+        // output (findings, errors), not just the header. Fall back to the first
+        // non-empty line when there is no substance. ~1000 chars is enough signal
+        // without blowing the context.
+        let substantive: Vec<&str> = text
             .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" | ")
-            .chars()
-            .take(180)
+            .map(|l| l.trim())
+            .filter(|l| {
+                !l.is_empty() && !l.starts_with("== ") && !l.starts_with("[discovery]")
+            })
             .collect();
+        let chosen: Vec<&str> = if substantive.is_empty() {
+            text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).take(1).collect()
+        } else {
+            substantive.into_iter().take(12).collect()
+        };
+        let preview: String = chosen.join(" | ").chars().take(1000).collect();
         self.exec_feed.push(ExecRecord {
             tool: job.tool_name,
             host: job.host.clone(),
