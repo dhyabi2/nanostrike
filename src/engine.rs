@@ -1489,6 +1489,7 @@ impl Engine {
     ) -> usize {
         let parsed = parse_tool_output(job.binary, job.tool_name, job.category, output);
         let mut created = 0usize;
+        let mut obs_added = 0usize; // observations contributed by THIS run (capped)
         for p in parsed.into_iter() {
             // Classify: recon/discovery/info → observation; generic keyword
             // signal → weakness; a structured detector assertion → vulnerability.
@@ -1503,7 +1504,16 @@ impl Engine {
             };
 
             if kind == FindingKind::Observation {
-                if self.observations.len() < 2000 {
+                // De-duplicate on (host, title) and cap how many observations a
+                // single verbose discovery run may add, so a tool that emits one
+                // line per discovered path/URL on a large surface cannot flood
+                // the observation set (seen hitting the 2000 cap after a handful
+                // of runs) and bury genuinely-new signal.
+                let dup = self
+                    .observations
+                    .iter()
+                    .any(|o| o.host == job.host && o.title == p.title);
+                if !dup && obs_added < 40 && self.observations.len() < 2000 {
                     self.observations.push(Observation {
                         tool: job.tool_name,
                         host: job.host.clone(),
@@ -1511,6 +1521,7 @@ impl Engine {
                         evidence: p.evidence,
                         tick: self.tick,
                     });
+                    obs_added += 1;
                 }
                 continue;
             }
