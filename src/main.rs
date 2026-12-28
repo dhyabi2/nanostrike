@@ -202,16 +202,24 @@ async fn main() {
                 if !has_key || st.llm_busy.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (running, ctx, tools, scope_host) = {
+                let (running, busy, ctx, tools, scope_host) = {
                     let e = st.engine.lock().unwrap();
                     (
                         e.run == RunState::Running || e.run == RunState::Executing,
+                        // A tool is already in flight, or an action is already
+                        // queued and not yet consumed. Asking the model for a new
+                        // action now is wasted: the engine cannot act on it until
+                        // the current one clears, and the model — seeing the same
+                        // context — just re-proposes the in-flight (tool,target)
+                        // over and over (observed: sqli-probe re-picked ~20x while
+                        // one 4-minute run was in flight). Wait for it to clear.
+                        e.pending_exec.is_some() || e.agent_next.is_some(),
                         e.agent_context(),
                         e.tool_names(),
                         e.eng.scope_hosts.first().cloned().unwrap_or_default(),
                     )
                 };
-                if !running || ctx.trim().is_empty() {
+                if !running || busy || ctx.trim().is_empty() {
                     continue;
                 }
                 st.llm_busy.store(true, Ordering::SeqCst);
