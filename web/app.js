@@ -19,6 +19,8 @@ let WS = { ...F.DEFAULT_CRITERIA };
 
 let S = null;            // latest snapshot
 let VIEW = 'setup';
+let setupIntent = false;  // true when the user explicitly opened Setup (lets them
+                          // reconfigure + relaunch mid-run instead of being bounced)
 let selFinding = null;
 let draft = null;        // setup form state
 let dbg = [];            // console log
@@ -91,7 +93,7 @@ function afterState(){
     window.__hashApplied=true;
   }
   // gate: stay on setup until launched
-  if(VIEW==='setup' && S.run!=='idle') VIEW = known ? h : 'dashboard';
+  if(VIEW==='setup' && S.run!=='idle' && !setupIntent) VIEW = known ? h : 'dashboard';
   renderChrome(); // header/sidebar/status only — never touches #content inputs
   // Don't rebuild the content view while the user is typing in it: that would
   // destroy the focused field on every poll and steal the cursor mid-keystroke.
@@ -164,7 +166,7 @@ function navItem(id,label,icon,active,bdg,disabled){
     style:disabled?'opacity:.4;pointer-events:none':''},
     [el('span',{class:'nav-ico',html:icon}), label]);
   if(bdg) it.appendChild(el('span',{class:'nav-badge',style:`background:${bdg[1]}`},String(bdg[0])));
-  if(!disabled){ const go=()=>{VIEW=id; window.__hashApplied=true;
+  if(!disabled){ const go=()=>{VIEW=id; setupIntent=(id==='setup'); window.__hashApplied=true;
       const hash = id==='findings' ? ('#'+F.encodeHash('findings',WS)) : ('#'+id);
       if(location.hash!==hash) history.replaceState(null,'',hash);
       renderChrome();renderActive();};
@@ -370,7 +372,7 @@ async function doLaunch(){
     model_name:draft.model_name, swarm_mode:!!draft.swarm, full_arsenal:!!draft.full,
     authorized_by:draft.authorized_by, roe_ack:!!draft.ack };
   await api('/api/launch','POST',eng);
-  VIEW='dashboard'; await poll();
+  VIEW='dashboard'; setupIntent=false; await poll();
 }
 
 /* ---------- Dashboard ---------- */

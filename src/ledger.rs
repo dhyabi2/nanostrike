@@ -5,7 +5,7 @@
 //! tool-calling `chat_with_tools()` — lands here in order.
 //!
 //! **One ledger file per scan.** Each `POST /api/launch` rolls the ledger over
-//! to a fresh file `ledger/scan-<UTC>-<n>.jsonl` and resets the hash chain to
+//! to a fresh file `history/scan-<UTC>-<n>.jsonl` and resets the hash chain to
 //! genesis, so every scan's RAW traffic is isolated and self-verifying. Calls
 //! made before the first launch (e.g. the `/api/llm` probe) land in a boot file
 //! opened on first write. All scan files stay on disk for later review.
@@ -33,7 +33,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const LEDGER_DIR: &str = "ledger";
+const LEDGER_DIR: &str = "history";
 pub const GENESIS: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 

@@ -11,6 +11,7 @@
 /reports
 /audit
 /ledger
+/history
 
 # Appliance build artifacts
 /deploy/dist
