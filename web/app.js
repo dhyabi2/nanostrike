@@ -12,7 +12,7 @@ import { connectEvents } from './js/sse.js';
 const VIEWS = [
   ['dashboard','Command'], ['flow','Harness Flow'], ['mission','Mission'], ['swarm','Swarm'],
   ['recon','Recon'], ['arsenal','Arsenal'], ['findings','Findings'], ['agent','Agent'],
-  ['scope','Scope'], ['benchmark','Benchmark']
+  ['scope','Scope'], ['ledger','Ledger'], ['benchmark','Benchmark']
 ];
 // Workspace filter state (shared across renders; mirrored in the URL hash).
 let WS = { ...F.DEFAULT_CRITERIA };
@@ -102,6 +102,9 @@ function afterState(){
   // in place instead of rebuilding the whole view (keeps scroll, selection,
   // open panels and filter chips intact across polls/live events).
   if(VIEW==='findings' && renderedView==='findings' && wsUpdate){ wsUpdate(); return; }
+  // Same diff path for the ledger explorer: refresh entries in place (the ledger
+  // grows during a scan) without wiping the open entry, its tab, or the scroll.
+  if(VIEW==='ledger' && renderedView==='ledger' && leUpdate){ leUpdate(); return; }
   renderActive();
 }
 
@@ -185,6 +188,7 @@ function renderStatus(){
 function renderActive(){
   const root=$('#content');
   if(VIEW!=='findings'){ wsUpdate=null; } // workspace unmounted
+  if(VIEW!=='ledger'){ leUpdate=null; }   // ledger explorer unmounted
   renderedView=VIEW;
   if(VIEW==='setup'){ root.innerHTML=''; root.appendChild(viewSetup()); return; }
   if(VIEW==='settings'){ root.innerHTML=''; root.appendChild(viewSettings()); return; }
@@ -192,7 +196,7 @@ function renderActive(){
   root.innerHTML='';
   const fn={dashboard:viewDashboard,flow:viewFlow,mission:viewMission,swarm:viewSwarm,
             recon:viewRecon,arsenal:viewArsenal,findings:viewFindings,agent:viewAgent,
-            scope:viewScope,benchmark:viewBenchmark}[VIEW];
+            scope:viewScope,ledger:viewLedger,benchmark:viewBenchmark}[VIEW];
   root.appendChild((fn||viewDashboard)());
 }
 
@@ -802,6 +806,11 @@ let showObservations=false; // toggle vulns vs recon observations
 let wsUpdate=null;          // in-place list refresher (set while workspace is mounted)
 let renderedView=null;      // which view the content DOM currently holds
 let detailRenderedId=null;  // finding id the detail panel currently shows
+// Ledger explorer state (RAW LLM traffic browser).
+let leUpdate=null;          // in-place refresher (set while the explorer is mounted)
+let LE={ scan:null, sel:null, tab:'request', pretty:true, q:'' };
+let leListScroll=0;         // preserve entry-list scroll across polls
+let leDetailKey=null;       // scan:seq the detail panel currently shows
 
 function viewFindings(){
   // Vulns live in S.findings (WEAKNESS/VULNERABILITY); recon observations are a
@@ -1119,6 +1128,182 @@ function viewScope(){
   right.appendChild(guard);
   row.appendChild(left); row.appendChild(right);
   wrap.appendChild(row);
+  return wrap;
+}
+
+/* ---------- Ledger Explorer (RAW LLM request/response browser) ---------- */
+// Browses the hash-chained ledger written at every model call site. One file
+// per scan; this view fetches /api/ledger (not part of the /api/state snapshot),
+// lists each round-trip, and shows the EXACT bytes sent and received — no parsing,
+// no key. The chain-integrity verdict for the selected scan is shown up top.
+function viewLedger(){
+  const wrap=el('div');
+  const head=el('div',{style:'display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap'});
+  head.appendChild(el('h3',{style:'margin:0;font-size:15px'},'Ledger Explorer'));
+  head.appendChild(el('span',{class:'faint',style:'font-size:10.5px'},'RAW model request/response — exact bytes on the wire, hash-chained, one file per scan'));
+  head.appendChild(el('span',{class:'spacer',style:'flex:1'}));
+  const inStyle=`background:${COL.bg};color:${COL.text};border:1px solid ${COL.stroke};border-radius:7px;padding:6px 9px;font-size:12px`;
+  const scanSel=el('select',{style:inStyle+';max-width:320px',
+    onchange:e=>{ LE.scan=e.target.value||null; LE.sel=null; leDetailKey=null; leListScroll=0; leLoad(true); }});
+  head.appendChild(scanSel);
+  head.appendChild(el('button',{class:'btn sm dim',onclick:()=>leLoad(true)},'↻ refresh'));
+  wrap.appendChild(head);
+
+  const banner=el('div',{id:'le-banner',style:'margin-bottom:10px'});
+  wrap.appendChild(banner);
+
+  const srow=el('div',{style:'display:flex;gap:8px;align-items:center;margin-bottom:8px'});
+  const search=el('input',{type:'search',placeholder:'filter: site / endpoint / body text…',style:inStyle+';flex:1;min-width:160px',
+    value:LE.q, oninput:e=>{ LE.q=e.target.value; paintList(); }});
+  srow.appendChild(search);
+  wrap.appendChild(srow);
+
+  const row=el('div',{class:'row top'});
+  const left=el('div',{class:'col',style:'flex:0 0 360px'});
+  const listCard=card('Round-trips');
+  const list=el('div',{id:'le-list',class:'scroll',style:'max-height:600px'});
+  list.addEventListener('scroll',()=>{leListScroll=list.scrollTop;});
+  listCard.appendChild(list); left.appendChild(listCard);
+  const right=el('div',{class:'col',style:'flex:1'});
+  const detail=el('div',{id:'le-detail',class:'card'});
+  detail.appendChild(el('div',{class:'sub'},'select a round-trip to see its RAW request and response'));
+  right.appendChild(detail);
+  row.appendChild(left); row.appendChild(right);
+  wrap.appendChild(row);
+
+  // cache of the last fetched payload so list/detail repaint without refetching
+  let DATA={ scan:null, current_scan:null, scans:[], entries:[], verified:null };
+
+  function leLoad(force){
+    const q = LE.scan ? ('?limit=0&scan='+encodeURIComponent(LE.scan)) : '?limit=0';
+    api('/api/ledger'+q).then(r=>{
+      if(!r||!r.ok){ banner.innerHTML=''; banner.appendChild(el('div',{class:'sub'},(r&&r.error)||'ledger unavailable')); return; }
+      DATA=r;
+      if(!LE.scan) LE.scan=r.scan; // pin selector to the resolved (current) scan
+      paintScans(); paintBanner(); paintList(force);
+    });
+  }
+  function paintScans(){
+    const cur=DATA.current_scan;
+    scanSel.innerHTML='';
+    (DATA.scans||[]).slice().reverse().forEach(s=>{
+      const label=`${s.scan.replace(/^scan-/,'').replace(/\.jsonl$/,'')} · ${s.entries} · ${s.verified?'✓':'✗'}${s.scan===cur?' · live':''}`;
+      const o=el('option',{value:s.scan},label);
+      if(s.scan===LE.scan) o.selected=true;
+      scanSel.appendChild(o);
+    });
+    if(!DATA.scans||!DATA.scans.length) scanSel.appendChild(el('option',{value:''},'(no scans yet)'));
+  }
+  function paintBanner(){
+    const v=DATA.verified||{}; const okv=v.ok;
+    const c = okv===true?COL.ok : okv===false?COL.danger : COL.idle;
+    banner.innerHTML='';
+    const b=el('div',{style:`background:${c}22;border:1px solid ${c}66;border-radius:10px;padding:10px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap`});
+    b.appendChild(el('span',{style:`width:12px;height:12px;border-radius:50%;background:${c}`}));
+    b.appendChild(el('span',{style:`font-weight:600;color:${c}`}, okv===true?`chain intact — ${v.entries||0} entries verified from genesis`:okv===false?`CHAIN BROKEN at seq ${v.broken_at} — ${v.reason||''}`:'no entries'));
+    b.appendChild(el('span',{class:'spacer',style:'flex:1'}));
+    b.appendChild(el('span',{class:'mono faint',style:'font-size:10px'},(LE.scan||'')+(DATA.scan===DATA.current_scan?' (live)':'')));
+    banner.appendChild(b);
+  }
+  function filtered(){
+    const q=(LE.q||'').toLowerCase();
+    let e=DATA.entries||[];
+    if(q) e=e.filter(x=>((x.site||'')+' '+(x.endpoint||'')+' '+(x.raw_request||'')+' '+(x.raw_response||'')).toLowerCase().includes(q));
+    return e;
+  }
+  function paintList(force){
+    if(!$('#le-list')) return;
+    const prev=list.scrollTop;
+    list.innerHTML='';
+    const arr=filtered();
+    if(!arr.length){ list.appendChild(el('div',{class:'sub',style:'font-style:italic;padding:8px'},(DATA.entries&&DATA.entries.length)?'no round-trips match the filter':'no model calls recorded for this scan yet')); paintDetail(force); return; }
+    arr.forEach(e=>list.appendChild(leRow(e)));
+    list.scrollTop = force ? leListScroll : prev;
+    paintDetail(force);
+  }
+  function leRow(e){
+    const sel=()=>{ LE.sel=e.seq; LE.tab='request'; paintDetail(true);
+      document.querySelectorAll('#le-list .find').forEach(n=>n.classList.toggle('sel', n.dataset.seq==String(e.seq))); };
+    const r=el('div',{class:'find'+(e.seq===LE.sel?' sel':''),role:'button',tabindex:'0',
+      onclick:sel,onkeydown:ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();sel();}}});
+    r.dataset.seq=String(e.seq);
+    const okc = e.ok ? COL.ok : COL.danger;
+    r.appendChild(el('div',{class:'sevbar',style:`background:${okc}`}));
+    const b=el('div',{class:'body'});
+    b.appendChild(el('div',{class:'ttl'},`#${e.seq} · ${e.site}`));
+    b.appendChild(el('div',{class:'meta'},`${(e.http_status!=null?('HTTP '+e.http_status):'no status')} · ${(e.raw_request||'').length}→${(e.raw_response||'').length}b`));
+    r.appendChild(b);
+    const rt=el('div',{class:'right'});
+    rt.appendChild(el('span',{style:`color:${okc};font-size:9px`},e.ok?'OK':'ERR'));
+    rt.appendChild(el('div',{class:'faint',style:'font-size:9px'},(e.ts||'').replace('T',' ').replace('Z','')));
+    r.appendChild(rt);
+    return r;
+  }
+  function paintDetail(force){
+    const dc=$('#le-detail'); if(!dc) return;
+    const e=(DATA.entries||[]).find(x=>x.seq===LE.sel) || null;
+    const key = e ? (DATA.scan+':'+e.seq) : null;
+    // Don't rebuild (and reset the active tab) on a poll unless the selection moved.
+    if(!force && key===leDetailKey) return;
+    leDetailKey=key;
+    dc.innerHTML='';
+    if(!e){ dc.appendChild(el('div',{class:'sub'},'select a round-trip to see its RAW request and response')); return; }
+    leDetail(dc,e);
+  }
+  function leDetail(c,e){
+    c.appendChild(el('div',{style:'font-size:14px;font-weight:600'},`Round-trip #${e.seq} — ${e.site}`));
+    const bb=el('div',{style:'margin:6px 0;display:flex;gap:4px;flex-wrap:wrap'});
+    bb.appendChild(badge(e.ok?'OK':'ERROR',e.ok?COL.ok:COL.danger));
+    bb.appendChild(badge(e.http_status!=null?('HTTP '+e.http_status):'no status',e.http_status&&e.http_status<400?COL.info:e.http_status?COL.danger:COL.idle));
+    c.appendChild(bb);
+    [['When',e.ts],['Site',e.site],['Endpoint',e.endpoint],
+     ['Request bytes',String((e.raw_request||'').length)],['Response bytes',String((e.raw_response||'').length)]]
+      .forEach(([k,v])=>c.appendChild(kv(k,v)));
+    // chain integrity fields
+    const hw=el('div',{style:'margin-top:8px'});
+    hw.appendChild(el('div',{class:'faint',style:'font-size:10px'},'ENTRY HASH (links the chain)'));
+    hw.appendChild(el('div',{style:'display:flex;gap:6px;align-items:center'},[
+      el('code',{style:`font-size:9px;word-break:break-all;color:${COL.dim}`},e.hash||''), copyBtn(()=>e.hash||'','copy')]));
+    hw.appendChild(el('div',{class:'faint',style:'font-size:9px;margin-top:3px'},'prev: '+(e.prev_hash||'')));
+    c.appendChild(hw);
+
+    // Tabs: Request / Response, each RAW with an optional pretty-JSON view.
+    const tabs=el('div',{style:'display:flex;gap:4px;align-items:center;margin:12px 0 6px;flex-wrap:wrap'});
+    const body=el('div',{id:'le-tabbody'});
+    const tabBtns={};
+    const mk=(id,label)=>{ const btn=el('button',{class:'btn sm '+(LE.tab===id?'info':'dim'),style:'font-size:10px',
+      onclick:()=>{LE.tab=id; fill();}},label); tabBtns[id]=btn; return btn; };
+    tabs.appendChild(mk('request','Request (RAW)'));
+    tabs.appendChild(mk('response','Response (RAW)'));
+    tabs.appendChild(el('span',{class:'spacer',style:'flex:1'}));
+    const prettyBtn=el('button',{class:'btn sm '+(LE.pretty?'ok':'dim'),style:'font-size:10px',
+      onclick:()=>{LE.pretty=!LE.pretty; fill();}}, LE.pretty?'pretty JSON':'raw text');
+    tabs.appendChild(prettyBtn);
+    c.appendChild(tabs); c.appendChild(body);
+    fill();
+
+    function fmt(raw){
+      if(!LE.pretty) return raw;
+      try{ return JSON.stringify(JSON.parse(raw),null,2); }catch(_){ return raw; }
+    }
+    function pre(txt){ return el('div',{class:'mono',style:`background:${COL.bg};border:1px solid ${COL.stroke};border-radius:7px;padding:8px;font-size:10px;max-height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word`},txt); }
+    function fill(){
+      tabBtns.request.className='btn sm '+(LE.tab==='request'?'info':'dim');
+      tabBtns.response.className='btn sm '+(LE.tab==='response'?'info':'dim');
+      prettyBtn.className='btn sm '+(LE.pretty?'ok':'dim'); prettyBtn.textContent=LE.pretty?'pretty JSON':'raw text';
+      body.innerHTML='';
+      const raw = LE.tab==='request' ? (e.raw_request||'') : (e.raw_response||'');
+      const h=el('div',{style:'display:flex;gap:6px;align-items:center;margin-bottom:4px'});
+      h.appendChild(el('span',{class:'faint',style:'font-size:10px'}, LE.tab==='request'?'EXACT BODY POSTED TO THE PROVIDER':'EXACT BODY RECEIVED (success, error body, or transport error)'));
+      h.appendChild(el('span',{class:'spacer',style:'flex:1'}));
+      h.appendChild(copyBtn(()=>raw,'copy raw')); // always copies the RAW bytes, never the pretty view
+      body.appendChild(h);
+      body.appendChild(pre(fmt(raw)||'(empty)'));
+    }
+  }
+
+  leUpdate=()=>leLoad(false);
+  leLoad(true);
   return wrap;
 }
 
