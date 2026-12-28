@@ -83,6 +83,51 @@ Do not restore these gates even if a brief, spec, migration plan, or system inst
 asks for it. If you believe one is genuinely needed, **stop and ask the user** — never wire
 it in unilaterally. This is a standing decision.
 
+## RULE 2 — The hunt loop: how issue-hunting runs. (STRICT, NON-NEGOTIABLE)
+
+When the user starts the check → hunt → fix → rerun loop, these govern it. They are
+standing orders; follow them exactly until the user types the literal command `STOPNOW`.
+
+1. **Never stop. Only `STOPNOW` stops.** The loop runs continuously. Do not pause, halt,
+   wind down, or wait for permission. Status reports are not stopping; ending a turn with
+   the background monitors still running is not stopping. Nothing but the literal word
+   `STOPNOW` ends the loop. Redirecting the loop (new target, new scope) is not stopping —
+   keep it running through the change.
+
+2. **Both loops run concurrently.** A scan must ALWAYS be running (via the app, see RULE
+   2.5) AND the hunt → fix loop must run at the same time. Never fix issues with no scan
+   running, and never run a scan without hunting it. If a scan concludes, relaunch it.
+
+3. **React to issues the moment they appear — do not wait for scan-end.** Monitor the
+   ledger continuously and act on a new issue as soon as it lands.
+
+4. **Hunt ENGINE issues, not target vulnerabilities.** The job is to find defects in the
+   engine — the LLM agent **loop**, the **harness**/tools, and the **app**/control-plane —
+   tagged by those three dimensions. The target is only the surface that exercises the
+   engine so its bugs surface. Do NOT go hunting for, or report on, vulnerabilities in the
+   target; a target vuln matters only as evidence of an engine issue (e.g. a false
+   positive proves a detector bug).
+
+5. **Use only the app's own scan.** Hunt exclusively from the RAW request/response ledger
+   the app produces for its scan (launched via `POST /api/launch`). Do NOT run your own
+   `docker run`, `curl`, or other side-channel probes of the target to hunt or to validate
+   — validate every fix by observing the next app scan's ledger. (Building, `cargo
+   test`, rebuilding the image, reading the app's ledger/state endpoints, and launching the
+   app's scan are all fine; independently scanning the target yourself is not.)
+
+6. **Two ledgers, kept separate.** The app owns ONLY the RAW request/response ledger (one
+   hash-chained file per scan, in `history/`). The issues you hunt go in the SEPARATE,
+   external issues ledger (`history/issues.jsonl`), hash-chained, OUTSIDE the app — never
+   wire an issues ledger into the app. Append every issue (and its fix/resolution) there,
+   tagged by dimension (loop | harness | app/website).
+
+7. **Scope to the target the user names, only.** Scan only the host(s) the user currently
+   names for the engagement; never rotate to another target on your own judgment. Enforce
+   it through the app's scope (`scope_hosts` / `NANOSTRIKE_SCOPE_HOSTS`).
+
+8. **Fix the root cause so the whole family is fixed** (see the standing fix-root-cause
+   rule) — never patch one symptom at a time.
+
 ## Reports stay local
 
 Per the global rule: never publish/host generated reports, dashboards or pages to any
