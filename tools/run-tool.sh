@@ -58,6 +58,18 @@ COOKIE="${NANOSTRIKE_COOKIE:-}"
 CK=()
 [ -n "$COOKIE" ] && CK=(-H "Cookie: $COOKIE")
 
+# Overall wall-clock budget for the heavy tool stages of an adapter, kept below
+# the harness tool-timeout. Injection adapters (sqlmap/commix/lfi) loop a slow
+# tool over every discovered URL, so against a WAF that slows each request they
+# blow past the harness timeout and get HARD-KILLED — losing any partial finding
+# and reporting only "timed out". _bt runs a tool with whatever budget remains
+# and swallows a time-cut/error (|| true) so the adapter always finishes, exits
+# cleanly, and its partial output is still parsed for findings. Root-cause fix
+# for the whole family of injection-probe timeouts; generic, override via env.
+_ADEADLINE=$(( $(date +%s) + ${NANOSTRIKE_ADAPTER_BUDGET:-240} ))
+abudget() { local n=$(( _ADEADLINE - $(date +%s) )); [ "$n" -lt 1 ] && n=1; echo "$n"; }
+_bt() { timeout "$(abudget)" "$@" || true; }
+
 # ---------------------------------------------------------------------------
 # Deep endpoint discovery.
 #
@@ -226,7 +238,7 @@ case "$BIN" in
                 case "$HOST" in
                   *\?*)
                     # Explicit parameterised endpoint — test it directly.
-                    sqlmap -u "$HOST" $COMMON $EXTRA ;;
+                    _bt sqlmap -u "$HOST" $COMMON $EXTRA ;;
                   *)
                     # Bare host: injectable endpoints are often an API the SPA calls
                     # over XHR and that is NOT linked from a static homepage. Use deep
@@ -240,34 +252,34 @@ case "$BIN" in
                     echo "[discovery] $FOUND parameterised endpoint(s) found (katana+xhr+wayback)"
                     grep -iE '/(api|graphql|track|order|search|lookup|query|v[0-9]+)/' "$DISC" | sort -u | head -20 | sed 's/^/[discovery] api> /'
                     if [ "$FOUND" -gt 0 ]; then
-                      sqlmap -m "$URLS" $COMMON $EXTRA
+                      _bt sqlmap -m "$URLS" $COMMON $EXTRA
                     fi
                     # Test discovered POST forms (url<TAB>body) individually.
                     if [ -s "${DISC}.post" ]; then
                       PN=$(wc -l < "${DISC}.post"); echo "[discovery] $PN POST form(s) to test"
                       while IFS="$(printf '\t')" read -r purl pbody; do
-                        [ -n "$purl" ] && sqlmap -u "$purl" --data="$pbody" $COMMON $EXTRA
+                        [ -n "$purl" ] && _bt sqlmap -u "$purl" --data="$pbody" $COMMON $EXTRA
                       done < "${DISC}.post"
                     fi
                     echo "[discovery] crawling live site + testing forms"
-                    sqlmap -u "$HOST" --crawl=2 --crawl-exclude='logout|signout' --forms $COMMON $EXTRA ;;
+                    _bt sqlmap -u "$HOST" --crawl=2 --crawl-exclude='logout|signout' --forms $COMMON $EXTRA ;;
                 esac ;;
   dalfox)       # XSS: discover GET+POST form params generically, then test each.
                 DCK=(); [ -n "$COOKIE" ] && DCK=(--cookie "$COOKIE")
                 case "$HOST" in
-                  *\?*) dalfox url "$HOST" --silence --skip-mining-dom --user-agent "$UA" "${DCK[@]}" ;;
+                  *\?*) _bt dalfox url "$HOST" --silence --skip-mining-dom --user-agent "$UA" "${DCK[@]}" ;;
                   *)
                     DISC=/tmp/disc_x.txt; katana_discover "$HOST" "$DISC"
                     GN=$(grep -cE '\?[^=]+=' "$DISC" 2>/dev/null || echo 0)
                     echo "[discovery] $GN GET param URL(s) for XSS"
                     # Reflected + DOM: dalfox with DOM analysis on every GET param URL.
                     grep -E '\?[^=]+=' "$DISC" | sort -u | head -60 | while IFS= read -r u; do
-                      dalfox url "$u" --silence --deep-domxss --mining-dom --user-agent "$UA" "${DCK[@]}"
+                      _bt dalfox url "$u" --silence --deep-domxss --mining-dom --user-agent "$UA" "${DCK[@]}"
                     done
                     # Reflected on POST forms.
                     if [ -s "${DISC}.post" ]; then
                       while IFS="$(printf '\t')" read -r purl pbody; do
-                        [ -n "$purl" ] && dalfox url "$purl" --data "$pbody" --silence --user-agent "$UA" "${DCK[@]}"
+                        [ -n "$purl" ] && _bt dalfox url "$purl" --data "$pbody" --silence --user-agent "$UA" "${DCK[@]}"
                       done < "${DISC}.post"
                     fi
                     # Stored XSS (generic store-then-retrieve): inject a uniquely
@@ -294,17 +306,17 @@ case "$BIN" in
                 # then let commix find and exploit any injectable one. Target-agnostic.
                 CMX=(--batch --random-agent); [ -n "$COOKIE" ] && CMX+=(--cookie="$COOKIE")
                 case "$HOST" in
-                  *\?*) commix --url="$HOST" "${CMX[@]}" ;;
+                  *\?*) _bt commix --url="$HOST" "${CMX[@]}" ;;
                   *)
                     DISC=/tmp/disc_cm.txt; katana_discover "$HOST" "$DISC"
                     CN=$(grep -cE '\?[^=]+=' "$DISC" 2>/dev/null || echo 0)
                     echo "[discovery] $CN GET + $([ -s "${DISC}.post" ] && wc -l < "${DISC}.post" || echo 0) POST target(s) for cmd-injection"
                     grep -E '\?[^=]+=' "$DISC" | sort -u | head -40 | while IFS= read -r u; do
-                      commix --url="$u" "${CMX[@]}"
+                      _bt commix --url="$u" "${CMX[@]}"
                     done
                     if [ -s "${DISC}.post" ]; then
                       while IFS="$(printf '\t')" read -r purl pbody; do
-                        [ -n "$purl" ] && commix --url="$purl" --data="$pbody" "${CMX[@]}"
+                        [ -n "$purl" ] && _bt commix --url="$purl" --data="$pbody" "${CMX[@]}"
                       done < "${DISC}.post"
                     fi ;;
                 esac ;;
@@ -327,13 +339,13 @@ case "$BIN" in
   lfi-probe)    # File inclusion / path traversal: discover params generically,
                 # then fuzz each with universal traversal + php://filter payloads.
                 case "$HOST" in
-                  *\?*) lfi-probe "$HOST" ;;
+                  *\?*) _bt lfi-probe "$HOST" ;;
                   *)
                     DISC=/tmp/disc_lfi.txt; katana_discover "$URL" "$DISC"
                     GP=$(grep -E '\?[^=]+=' "$DISC" | sort -u | head -60)
                     LN=$(printf '%s\n' "$GP" | grep -c . ); echo "[discovery] $LN GET param URL(s) for LFI"
-                    [ -n "$GP" ] && printf '%s\n' "$GP" | xargs -r lfi-probe
-                    [ -s "${DISC}.post" ] && lfi-probe < "${DISC}.post" ;;
+                    [ -n "$GP" ] && printf '%s\n' "$GP" | xargs -r timeout "$(abudget)" lfi-probe
+                    [ -s "${DISC}.post" ] && _bt lfi-probe < "${DISC}.post" ;;
                 esac ;;
   domxss-probe) # DOM-based XSS (SPA): render the app in headless Chromium,
                 # discover its client-side routes + params, inject universal
