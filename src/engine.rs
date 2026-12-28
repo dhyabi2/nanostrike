@@ -1158,6 +1158,15 @@ impl Engine {
             self.discarded_unproven(),
             self.observations.len(),
         ));
+        // What is running RIGHT NOW. A long tool is not yet in the done-list
+        // (that lists only COMPLETED work), so without this the agent re-proposes
+        // the in-flight (tool,target) before it finishes. Tell it explicitly.
+        if let Some(p) = &self.pending_exec {
+            s.push_str(&format!(
+                "IN FLIGHT right now (do NOT propose this — it is already running): {} on {}\n",
+                p.tool_name, p.host
+            ));
+        }
         // Discovered endpoints (attack surface the crawl observed).
         let surface: Vec<String> = self
             .recon
