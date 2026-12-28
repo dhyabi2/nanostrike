@@ -385,7 +385,63 @@ case "$BIN" in
   trufflehog)   if [ -d /src ]; then trufflehog filesystem /src --no-update --json 2>/dev/null; else echo "[adapter] no /src mounted — set NANOSTRIKE_SOURCE_DIR to scan a checkout."; exit 3; fi ;;
   semgrep)      if [ -d /src ]; then semgrep --config auto --quiet --json /src 2>/dev/null; else echo "[adapter] no /src mounted — set NANOSTRIKE_SOURCE_DIR to scan a checkout."; exit 3; fi ;;
   grype)        if [ -d /src ]; then grype dir:/src -o table 2>/dev/null; else grype "$HOST" -o table 2>/dev/null; fi ;;
-  curl)         curl -sS -i --max-time 20 -A "$UA" -H 'Accept: text/html,application/xhtml+xml' "${CK[@]}" "$HOST" | head -40 ;;
+  curl)         # Several Recon/Discovery adapters map to the curl binary. A bare
+                # `curl $HOST` only ever fetches the aimed URL (the origin root by
+                # default), so robots-sitemap / openapi-parse / graphql-introspect
+                # were no-ops that returned the homepage and got marked fail. Here
+                # each actually probes its namesake well-known location. Generic:
+                # standard paths that exist (or not) on ANY target, no per-target
+                # data. A SPA/Vercel catch-all answers every path with 200 + the
+                # HTML app shell, so a 200 is NOT proof a resource exists: when a
+                # request for a non-HTML resource comes back text/html we treat it
+                # as ABSENT (the shell), which also kills the SPA false-fail/FP.
+                ORIGIN="$(printf '%s' "$URL" | sed -E 's#(^[a-zA-Z]+://[^/]+).*#\1#')"
+                # _probe <path>: prints "CODE<TAB>CTYPE" to fd and body to stdout.
+                _hdr=/tmp/ns_wk_h.$$; _bdy=/tmp/ns_wk_b.$$
+                _probe() { curl -sS --max-time 12 -A "$UA" "${CK[@]}" -D "$_hdr" -o "$_bdy" "$1" 2>/dev/null
+                           _CODE="$(awk 'NR==1{print $2}' "$_hdr" 2>/dev/null)"; _CODE="${_CODE:-000}"
+                           _CT="$(grep -i '^content-type:' "$_hdr" 2>/dev/null | head -1 | tr -d '\r' | awk '{print tolower($2)}')"; }
+                case "$ADAPTER" in
+                  robots-sitemap)
+                    for p in robots.txt sitemap.xml sitemap_index.xml; do
+                      _probe "$ORIGIN/$p"
+                      [ "$_CODE" != "200" ] && { echo "[robots-sitemap] /$p absent (HTTP $_CODE)"; continue; }
+                      case "$_CT" in *text/html*) echo "[robots-sitemap] /$p returns the HTML app shell (SPA catch-all) — no real /$p"; continue ;; esac
+                      echo "[robots-sitemap] /$p present (HTTP 200, ${_CT:-?}):"; head -40 "$_bdy"
+                      grep -ioE '(Disallow|Allow|Sitemap): *\S+|<loc>[^<]+</loc>' "$_bdy" | head -40
+                    done ;;
+                  openapi-parse)
+                    _found=0
+                    for p in openapi.json swagger.json v3/api-docs api-docs openapi.yaml swagger.yaml v2/swagger.json .well-known/openapi api/openapi.json api/swagger.json; do
+                      _probe "$ORIGIN/$p"
+                      [ "$_CODE" != "200" ] && continue
+                      case "$_CT" in *text/html*) continue ;; esac
+                      echo "[openapi-parse] spec at /$p (HTTP 200, ${_CT:-?}):"; _found=1
+                      if command -v jq >/dev/null 2>&1 && jq -e . "$_bdy" >/dev/null 2>&1; then
+                        jq -r '(.paths // {}) | keys[]? | "[openapi-parse] path> \(.)"' "$_bdy" 2>/dev/null | head -80
+                      else
+                        grep -oE '"/[A-Za-z0-9_{}./-]+"' "$_bdy" | sort -u | sed 's/^/[openapi-parse] path> /' | head -80
+                      fi
+                    done
+                    [ "$_found" = 0 ] && echo "[openapi-parse] no OpenAPI/Swagger spec at the standard locations (or only the SPA shell answered)" ;;
+                  graphql-introspect)
+                    _Q='{"query":"query{__schema{queryType{name} types{name}}}"}'
+                    _found=0
+                    for ep in graphql api/graphql v1/graphql graphql/console graphql/v1 query api/gql; do
+                      curl -sS --max-time 12 -A "$UA" "${CK[@]}" -H 'Content-Type: application/json' -X POST --data "$_Q" -D "$_hdr" -o "$_bdy" "$ORIGIN/$ep" 2>/dev/null
+                      _CODE="$(awk 'NR==1{print $2}' "$_hdr" 2>/dev/null)"; _CT="$(grep -i '^content-type:' "$_hdr" 2>/dev/null | head -1 | tr -d '\r' | awk '{print tolower($2)}')"
+                      case "$_CT" in *text/html*) continue ;; esac
+                      if grep -q '"__schema"\|"queryType"' "$_bdy" 2>/dev/null; then
+                        echo "[graphql-introspect] introspection ENABLED at /$ep (HTTP $_CODE) — schema is exposed"; head -20 "$_bdy"; _found=1
+                      elif grep -qi 'introspection.*disabled\|GRAPHQL_VALIDATION_FAILED\|must not have a selection\|"errors"' "$_bdy" 2>/dev/null; then
+                        echo "[graphql-introspect] GraphQL endpoint at /$ep but introspection appears disabled (HTTP $_CODE)"; _found=1
+                      fi
+                    done
+                    [ "$_found" = 0 ] && echo "[graphql-introspect] no GraphQL endpoint answered introspection at the standard locations" ;;
+                  *)
+                    curl -sS -i --max-time 20 -A "$UA" -H 'Accept: text/html,application/xhtml+xml' "${CK[@]}" "$HOST" | head -40 ;;
+                esac
+                rm -f "$_hdr" "$_bdy" 2>/dev/null; true ;;
   interactsh-client) echo "[adapter] OOB canary requires an interactsh listener/server; supply one via operator infra."; exit 3 ;;
   jwt-tamper)   # JWT signature-bypass / forgery: alg:none, no-verify, RS256->HS256
                 # key confusion, weak HMAC secret. Needs one valid token to tamper
