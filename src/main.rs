@@ -206,14 +206,17 @@ async fn main() {
                     let e = st.engine.lock().unwrap();
                     (
                         e.run == RunState::Running || e.run == RunState::Executing,
-                        // A tool is already in flight, or an action is already
-                        // queued and not yet consumed. Asking the model for a new
-                        // action now is wasted: the engine cannot act on it until
-                        // the current one clears, and the model — seeing the same
-                        // context — just re-proposes the in-flight (tool,target)
-                        // over and over (observed: sqli-probe re-picked ~20x while
-                        // one 4-minute run was in flight). Wait for it to clear.
-                        e.pending_exec.is_some() || e.agent_next.is_some(),
+                        // An action is already queued and not yet consumed by the
+                        // engine. Asking the model again now is wasted: it would
+                        // just re-propose the same in-flight (tool,target) every
+                        // 12s (observed: sqli-probe re-picked ~20x during one
+                        // 4-minute run). Gate on agent_next ONLY — NOT on
+                        // pending_exec: while a tool runs we WANT the agent to
+                        // queue its next pick so the engine runs the agent's
+                        // choice next instead of falling back to the baseline
+                        // sweep. One queued action at a time → no spam, agent
+                        // steers every step.
+                        e.agent_next.is_some(),
                         e.agent_context(),
                         e.tool_names(),
                         e.eng.scope_hosts.first().cloned().unwrap_or_default(),
