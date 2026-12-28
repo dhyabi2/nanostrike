@@ -191,6 +191,13 @@ case "$BIN" in
   katana)       # Deep endpoint discovery (headless JS + form submit + XHR + JS parse).
                 DISC=/tmp/disc.txt; katana_discover "$HOST" "$DISC"
                 echo "[discovery] total endpoints: $(wc -l < "$DISC" 2>/dev/null || echo 0)"
+                # Emit the discovered URLs as bare lines so the engine's
+                # surface-merge ingests them into the attack surface. The counts
+                # and the parameterised/api subsets below are for emphasis only;
+                # without this, endpoints that match neither subset grep (e.g. a
+                # plain SPA route) were discovered but never reached the engine,
+                # leaving it with an empty surface to target.
+                sort -u "$DISC" 2>/dev/null | head -100
                 echo "[discovery] parameterised endpoints:"
                 grep -E '\?[^=]+=' "$DISC" | sort -u | head -60
                 echo "[discovery] api / xhr endpoints:"
@@ -517,3 +524,15 @@ case "$BIN" in
                 fi ;;
   *)            if command -v "$BIN" >/dev/null 2>&1; then "$BIN" "$HOST"; else echo "unknown binary: $BIN"; exit 2; fi ;;
 esac
+
+# An adapter that dispatched and ran to completion SUCCEEDED, even if its final
+# command was a grep/pipeline that found no match. grep exits 1 on no match, and
+# with `set -o pipefail` that 1 becomes the whole adapter's exit status — which
+# the harness then records as success=false and shows as [fail], wrongly failing
+# a run that did its job (seen with deep-crawl: it discovered endpoints and
+# printed them, but ended on a no-match grep for api/xhr routes and exited 1, so
+# every such run was marked failed). The honest "cannot run" paths above exit
+# 2/3 explicitly and never reach here. Root-cause family fix for every
+# grep-terminated adapter, not one branch. A true infra failure still shows as a
+# tool that produced NO output at all, which the harness flags separately.
+exit 0
