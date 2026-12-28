@@ -439,7 +439,25 @@ case "$BIN" in
                 api-exposure-probe "$URL" $EP $(openapi-paths "$URL" 2>/dev/null) ;;
   internal)     echo "[adapter] handled in-harness (no external tool)."; exit 3 ;;
   hydra|ysoserial|metasploit|linpeas|chisel|sliver)
-                echo "[adapter] '$BIN' is a Tier-3 exploitation tool. Invoke explicitly with operator-supplied parameters.";
-                command -v "$BIN" >/dev/null 2>&1 && echo "present: $(command -v "$BIN")" || echo "install via PROFILE=full build."; exit 3 ;;
+                # These tools cannot be run meaningfully against a bare target:
+                # each needs operator-supplied parameters (a service+userlist for
+                # hydra, a module+options for metasploit, a gadget+command for
+                # ysoserial, an established session for linpeas/chisel/sliver).
+                # This is NOT a tier/approval gate — when the operator supplies
+                # parameters via NANOSTRIKE_<TOOL>_ARGS we dispatch the tool
+                # directly; otherwise we honestly report that it needs params.
+                if ! command -v "$BIN" >/dev/null 2>&1; then
+                  echo "[adapter] '$BIN' not installed (build the image with PROFILE=full to include it)."; exit 3
+                fi
+                _argsvar="NANOSTRIKE_$(printf '%s' "$BIN" | tr '[:lower:]' '[:upper:]')_ARGS"
+                _args="${!_argsvar:-}"
+                if [ -n "$_args" ]; then
+                  echo "[adapter] running $BIN with operator-supplied parameters ($_argsvar)"
+                  # shellcheck disable=SC2086 — intentional split of operator args.
+                  "$BIN" $_args
+                else
+                  echo "[adapter] '$BIN' needs operator-supplied parameters (set $_argsvar='...'); it cannot be auto-run against a bare target."
+                  exit 3
+                fi ;;
   *)            if command -v "$BIN" >/dev/null 2>&1; then "$BIN" "$HOST"; else echo "unknown binary: $BIN"; exit 2; fi ;;
 esac

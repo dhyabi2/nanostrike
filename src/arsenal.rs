@@ -275,6 +275,15 @@ pub async fn run_tool(
         "NANOSTRIKE_SESSION_SAMPLES",
         "NANOSTRIKE_BRUTE_USERS",
         "NANOSTRIKE_BRUTE_PASSWORDS",
+        // Operator-supplied parameters for the param-needing exploitation tools
+        // (see run-tool.sh). Present only enables direct dispatch of that tool;
+        // absent, the adapter honestly reports it needs params. Not a gate.
+        "NANOSTRIKE_HYDRA_ARGS",
+        "NANOSTRIKE_YSOSERIAL_ARGS",
+        "NANOSTRIKE_METASPLOIT_ARGS",
+        "NANOSTRIKE_LINPEAS_ARGS",
+        "NANOSTRIKE_CHISEL_ARGS",
+        "NANOSTRIKE_SLIVER_ARGS",
     ] {
         if let Ok(val) = std::env::var(key) {
             if !val.is_empty() {
