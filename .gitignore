@@ -10,6 +10,7 @@
 /evidence
 /reports
 /audit
+/ledger
 
 # Appliance build artifacts
 /deploy/dist

@@ -12,6 +12,7 @@ mod benchmark;
 mod cvss;
 mod engine;
 mod evidence;
+mod ledger;
 mod llm;
 mod model;
 mod novelty;
@@ -323,6 +324,7 @@ async fn main() {
         .route("/api/exec", post(exec_tool))
         .route("/api/evidence/:id", get(evidence_detail))
         .route("/api/reports/:id", get(report_detail))
+        .route("/api/ledger", get(ledger_handler))
         .route("/api/settings", get(get_settings).post(set_settings))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state.clone());
@@ -536,6 +538,24 @@ async fn report_detail(Path(id): Path<u32>) -> impl IntoResponse {
         )
             .into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct LedgerQuery {
+    limit: Option<usize>,
+}
+
+/// Review the RAW LLM ledger: the most recent entries (default 100, `?limit=N`,
+/// `?limit=0` for all) plus a chain-integrity summary (always re-walked).
+async fn ledger_handler(Query(q): Query<LedgerQuery>) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(100);
+    let entries = ledger::entries(limit);
+    Json(json!({
+        "ok": true,
+        "count": entries.len(),
+        "verified": ledger::verify(),
+        "entries": entries,
+    }))
 }
 
 async fn health() -> impl IntoResponse {

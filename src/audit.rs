@@ -99,6 +99,16 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Format an epoch-seconds instant as an ISO-8601 UTC string (shared with the
+/// LLM ledger so timestamps are consistent across logs).
+pub fn iso_utc(epoch_secs: u64) -> String {
+    let days = epoch_secs / 86_400;
+    let rem = epoch_secs % 86_400;
+    let (y, m, d) = civil_from_days(days as i64);
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss)
+}
+
 /// Days-since-epoch -> (year, month, day), proleptic Gregorian.
 /// Howard Hinnant's algorithm. Avoids a chrono dependency.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

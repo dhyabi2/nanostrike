@@ -198,24 +198,42 @@ pub fn complete(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, Str
         // before emitting visible content.
         "max_tokens": 1800
     });
+    // RAW request as it crosses the wire (the API key lives in the header, which
+    // we deliberately do NOT record).
+    let raw_req = body.to_string();
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
     let resp = agent
         .post(&url)
         .set("Authorization", &format!("Bearer {}", cfg.api_key))
         .set("Content-Type", "application/json")
-        .send_string(&body.to_string());
+        .send_string(&raw_req);
 
     match resp {
         Ok(r) => {
-            let txt = r.into_string().map_err(|e| format!("read body: {e}"))?;
-            extract_content(&txt)
+            let status = r.status();
+            match r.into_string() {
+                Ok(txt) => {
+                    crate::ledger::record("complete", &url, &raw_req, &txt, Some(status), true);
+                    extract_content(&txt)
+                }
+                Err(e) => {
+                    let m = format!("read body: {e}");
+                    crate::ledger::record("complete", &url, &raw_req, &m, Some(status), false);
+                    Err(m)
+                }
+            }
         }
         Err(ureq::Error::Status(code, r)) => {
             let detail = r.into_string().unwrap_or_default();
+            crate::ledger::record("complete", &url, &raw_req, &detail, Some(code), false);
             let snippet: String = detail.chars().take(240).collect();
             Err(format!("HTTP {code}: {snippet}"))
         }
-        Err(e) => Err(format!("transport: {e}")),
+        Err(e) => {
+            let m = format!("transport: {e}");
+            crate::ledger::record("complete", &url, &raw_req, &m, None, false);
+            Err(m)
+        }
     }
 }
 
@@ -329,6 +347,7 @@ pub fn chat_with_tools(
         body["tool_choice"] = serde_json::Value::String("auto".into());
     }
 
+    let raw_req = body.to_string();
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(90))
         .build();
@@ -336,16 +355,34 @@ pub fn chat_with_tools(
         .post(&url)
         .set("Authorization", &format!("Bearer {}", cfg.api_key))
         .set("Content-Type", "application/json")
-        .send_string(&body.to_string());
+        .send_string(&raw_req);
 
     let txt = match resp {
-        Ok(r) => r.into_string().map_err(|e| format!("read body: {e}"))?,
+        Ok(r) => {
+            let status = r.status();
+            match r.into_string() {
+                Ok(txt) => {
+                    crate::ledger::record("chat_with_tools", &url, &raw_req, &txt, Some(status), true);
+                    txt
+                }
+                Err(e) => {
+                    let m = format!("read body: {e}");
+                    crate::ledger::record("chat_with_tools", &url, &raw_req, &m, Some(status), false);
+                    return Err(m);
+                }
+            }
+        }
         Err(ureq::Error::Status(code, r)) => {
             let detail = r.into_string().unwrap_or_default();
+            crate::ledger::record("chat_with_tools", &url, &raw_req, &detail, Some(code), false);
             let snippet: String = detail.chars().take(240).collect();
             return Err(format!("HTTP {code}: {snippet}"));
         }
-        Err(e) => return Err(format!("transport: {e}")),
+        Err(e) => {
+            let m = format!("transport: {e}");
+            crate::ledger::record("chat_with_tools", &url, &raw_req, &m, None, false);
+            return Err(m);
+        }
     };
     parse_chat_result(&txt)
 }
