@@ -1173,19 +1173,32 @@ impl Engine {
                 s.push_str(&format!("  - {e}\n"));
             }
         }
-        // Done-list: every tool already attempted (latest status wins), so the
-        // model stops re-proposing completed work. Compact — names only.
-        let mut done: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+        // Done-list: every (tool, TARGET) already executed, latest status wins.
+        // Keyed on the pair, not the tool name alone — otherwise the model keeps
+        // re-proposing the SAME probe on the SAME endpoint (observed: sqli-probe
+        // on the one interesting URL picked 40+ times), wasting LLM calls. Showing
+        // the exact pair it already ran is what stops the repetition.
+        let mut done: std::collections::BTreeMap<(String, String), bool> =
+            std::collections::BTreeMap::new();
         for r in self.exec_feed.iter() {
-            done.insert(r.tool.to_string(), r.ok);
+            done.insert((r.tool.to_string(), r.host.clone()), r.ok);
         }
         if !done.is_empty() {
             let items: Vec<String> = done
                 .iter()
-                .map(|(t, ok)| if *ok { t.clone() } else { format!("{t}(failed)") })
+                .take(40)
+                .map(|((t, h), ok)| {
+                    if *ok {
+                        format!("{t} on {h}")
+                    } else {
+                        format!("{t} on {h} (failed)")
+                    }
+                })
                 .collect();
-            s.push_str("Already attempted (do NOT repeat these — pick something else):\n  ");
-            s.push_str(&items.join(", "));
+            s.push_str(
+                "Already attempted — do NOT repeat any of these (same tool + same target); pick a DIFFERENT tool, or the same tool on a DIFFERENT endpoint:\n  ",
+            );
+            s.push_str(&items.join("\n  "));
             s.push('\n');
         }
         // Recent tool runs WITH their actual output (not just a banner), so the
