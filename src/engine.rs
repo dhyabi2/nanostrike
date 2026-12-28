@@ -1294,6 +1294,58 @@ impl Engine {
             self.exec_feed.drain(0..d);
         }
 
+        // Merge endpoints discovered mid-run into the attack surface so the model
+        // (which drives tool selection) sees paths the crawl/probes turned up —
+        // not only the launch-time recon. Without this, a crawl can find /api/*
+        // routes yet the surface shown to the model never grows. Generic: take
+        // the path from each pure-URL line the tool emitted (adapters already
+        // scope their output to the target host) and attach it to this job's
+        // host. No target specifics; capped and de-duplicated.
+        {
+            let h = job.host.trim();
+            let h = h.strip_prefix("https://").or_else(|| h.strip_prefix("http://")).unwrap_or(h);
+            let host_bare = h.trim_end_matches('/').split('/').next().unwrap_or(h).to_string();
+            let mut added = 0usize;
+            for line in text.lines() {
+                let l = line.trim();
+                let is_url = (l.starts_with("http://") || l.starts_with("https://"))
+                    && !l.chars().any(char::is_whitespace);
+                if !is_url {
+                    continue;
+                }
+                if let Some(pos) = l.find("://") {
+                    let after = &l[pos + 3..];
+                    if let Some(slash) = after.find('/') {
+                        let path = &after[slash..];
+                        if path.len() > 1
+                            && path.len() < 160
+                            && self.recon.nodes.len() < 300
+                            && added < 50
+                            && !self
+                                .recon
+                                .nodes
+                                .iter()
+                                .any(|n| n.host == host_bare && n.label == path)
+                        {
+                            self.recon.nodes.push(recon::GraphNode {
+                                host: host_bare.clone(),
+                                label: path.to_string(),
+                                root: false,
+                            });
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            if added > 0 {
+                self.log(
+                    4,
+                    LogKind::Info,
+                    format!("surface +{added} endpoint(s) discovered by {}", job.tool_name),
+                );
+            }
+        }
+
         // The full artifact was already persisted by the arsenal driver (with a
         // SHA-256 the evidence gate verifies). Keep the legacy tick-named copy
         // only as a fallback when the driver could not write one.

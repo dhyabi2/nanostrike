@@ -86,7 +86,8 @@ katana_discover() {
   if command -v katana >/dev/null 2>&1; then
     # Static pass (default): parse HTML + JS bundles for endpoint strings. No
     # browser, low memory — safe to run in the autonomous loop.
-    katana -u "$_t" -silent -d "${NANOSTRIKE_CRAWL_DEPTH:-3}" -c 10 -kf all -jc -fs fqdn \
+    timeout "${NANOSTRIKE_CRAWL_STAGE_BUDGET:-90}" \
+      katana -u "$_t" -silent -d "${NANOSTRIKE_CRAWL_DEPTH:-3}" -c 10 -kf all -jc -fs fqdn \
       -cos 'logout|signout|logoff|/destroy' \
       -H "User-Agent: $UA" "${CK[@]}" 2>/dev/null >> "$_out" || true
     # Decide whether a headless pass is warranted. A link/JS-string crawler
@@ -120,7 +121,7 @@ katana_discover() {
     fi
   fi
   # historical URLs (often expose long-lived ?id=/api routes)
-  echo "$_host" | waybackurls 2>/dev/null >> "$_out" || true
+  echo "$_host" | timeout "${NANOSTRIKE_WAYBACK_BUDGET:-25}" waybackurls 2>/dev/null >> "$_out" || true
   # Enforce scope on the collected URLs too: keep only those on the in-scope
   # host. Off-scope links a page references (CDNs, third parties) are dropped —
   # discovered, never tested.
