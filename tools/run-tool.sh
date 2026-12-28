@@ -109,7 +109,11 @@ katana_discover() {
     # operator forced it off. Capped at low concurrency to bound memory.
     if [ "${NANOSTRIKE_HEADLESS:-auto}" = "1" ] || { [ "${NANOSTRIKE_HEADLESS:-auto}" != "0" ] && [ "$_spa" = "1" ]; }; then
       echo "[discovery] SPA/JS-app shell detected (js=$_js, api-paths=$_api) — escalating to headless XHR capture" >&2
-      katana -u "$_t" -silent -d "${NANOSTRIKE_CRAWL_DEPTH:-2}" -c "${NANOSTRIKE_HEADLESS_CONC:-2}" \
+      # Hard overall budget so a stuck Chromium can never hang the adapter (which
+      # would otherwise burn the whole tool timeout and report a failure); on
+      # timeout the static-crawl results already in $_out still stand.
+      timeout "${NANOSTRIKE_HEADLESS_BUDGET:-120}" \
+        katana -u "$_t" -silent -d "${NANOSTRIKE_CRAWL_DEPTH:-2}" -c "${NANOSTRIKE_HEADLESS_CONC:-2}" \
         -kf all -jc -xhr -headless -no-sandbox -system-chrome -aff -timeout 20 -fs fqdn \
         -cos 'logout|signout|logoff|/destroy' \
         -H "User-Agent: $UA" "${CK[@]}" 2>/dev/null >> "$_out" || true

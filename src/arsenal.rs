@@ -225,6 +225,11 @@ pub async fn run_tool(
     }
     // Resource ceilings (rate-limit / blast-radius control).
     cmd.arg("--memory").arg("2g").arg("--cpus").arg("2").arg("--pids-limit").arg("512");
+    // Larger /dev/shm so headless Chromium (katana's JS/XHR discovery pass) does
+    // not hang/crash on the 64 MB default — without this the SPA's fetch()-only
+    // API routes are never discovered. Generic; override via env.
+    let shm = std::env::var("NANOSTRIKE_ARSENAL_SHM").unwrap_or_else(|_| "1g".into());
+    cmd.arg("--shm-size").arg(shm);
     // White-box source tree, mounted read-only at /src for trufflehog/semgrep/grype.
     if let Ok(src) = std::env::var("NANOSTRIKE_SOURCE_DIR") {
         if !src.trim().is_empty() && std::path::Path::new(&src).is_dir() {
