@@ -77,6 +77,22 @@ fn grade_sslscan() -> CorpusResult {
         ("sslscan", "SSLv3    enabled\nTLSv1.2  enabled", 1, Some(Severity::Medium)),
         ("sslscan", "TLSv1.0  enabled\nTLSv1.3  enabled", 1, Some(Severity::Medium)),
         ("sslscan", "TLSv1.2  enabled\nTLSv1.3  enabled", 0, None),
+        // Realistic sslscan listing: legacy protocols present but DISABLED, only
+        // 1.2/1.3 enabled. Must NOT flag — the bare protocol name appears on the
+        // "disabled" lines. This is the real-world case that false-positived.
+        (
+            "sslscan",
+            "SSLv2     disabled\nSSLv3     disabled\nTLSv1.0   disabled\nTLSv1.1   disabled\nTLSv1.2   enabled\nTLSv1.3   enabled",
+            0,
+            None,
+        ),
+        // Legacy protocol genuinely enabled amid a full listing -> one finding.
+        (
+            "sslscan",
+            "SSLv2     disabled\nSSLv3     disabled\nTLSv1.0   enabled\nTLSv1.1   disabled\nTLSv1.2   enabled\nTLSv1.3   enabled",
+            1,
+            Some(Severity::Medium),
+        ),
     ];
     grade_parser("sslscan-tls", cases)
 }

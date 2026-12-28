@@ -1728,20 +1728,27 @@ pub fn parse_tool_output(
             }
         }
         "sslscan" => {
-            if low.contains("sslv2")
-                || low.contains("sslv3")
-                || low.contains("tlsv1.0")
-                || low.contains("tls 1.0")
-            {
-                let ev: String = output
-                    .lines()
-                    .filter(|l| {
-                        let x = l.to_lowercase();
-                        x.contains("ssl") || x.contains("tls")
-                    })
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
+            // A weak protocol is a finding only when sslscan reports it ENABLED.
+            // sslscan always LISTS every protocol with its status, so matching
+            // the bare protocol name false-positives on modern servers that list
+            // the legacy protocols as "disabled" (e.g. "SSLv3  disabled"). Match
+            // per line: a weak-protocol token on a line that says "enabled" and
+            // not "disabled".
+            let weak_enabled: Vec<&str> = output
+                .lines()
+                .filter(|l| {
+                    let x = l.to_lowercase();
+                    let is_weak = x.contains("sslv2")
+                        || x.contains("sslv3")
+                        || x.contains("tlsv1.0")
+                        || x.contains("tls 1.0")
+                        || x.contains("tlsv1.1")
+                        || x.contains("tls 1.1");
+                    is_weak && x.contains("enabled") && !x.contains("disabled")
+                })
+                .collect();
+            if !weak_enabled.is_empty() {
+                let ev: String = weak_enabled.iter().take(4).copied().collect::<Vec<_>>().join(" | ");
                 out.push(ParsedFinding {
                     title: "weak TLS/SSL protocol enabled".to_string(),
                     category: "Resilience".to_string(),

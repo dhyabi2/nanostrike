@@ -69,6 +69,14 @@ CK=()
 # JS bundles (-jc) for endpoint strings. Results (absolute URLs) go to $2.
 katana_discover() {
   _t="$1"; _out="$2"; : > "$_out"
+  # One wall-clock budget for ALL network-gathering stages below — present and
+  # future. Root-cause fix: bound the discovery pipeline as a whole, not each
+  # stage ad hoc, so a slow/stuck stage (or a new one added later) can never
+  # push the adapter past the harness tool-timeout and be killed with its
+  # partial results lost. Each stage is given whatever time remains; local
+  # post-processing (scope filter, dedup) always runs afterwards.
+  _DEADLINE=$(( $(date +%s) + ${NANOSTRIKE_DISCOVERY_BUDGET:-180} ))
+  _budget() { local n=$(( _DEADLINE - $(date +%s) )); [ "$n" -lt 1 ] && n=1; echo "$n"; }
   # Normalise the seed to a URL. Callers may pass a bare host/IP (optionally with
   # a port, e.g. "10.0.0.5:3000"); katana given a scheme-less seed assumes https,
   # which fails outright against a plaintext HTTP port and discovers nothing.
@@ -86,7 +94,7 @@ katana_discover() {
   if command -v katana >/dev/null 2>&1; then
     # Static pass (default): parse HTML + JS bundles for endpoint strings. No
     # browser, low memory — safe to run in the autonomous loop.
-    timeout "${NANOSTRIKE_CRAWL_STAGE_BUDGET:-90}" \
+    timeout "$(_budget)" \
       katana -u "$_t" -silent -d "${NANOSTRIKE_CRAWL_DEPTH:-3}" -c 10 -kf all -jc -fs fqdn \
       -cos 'logout|signout|logoff|/destroy' \
       -H "User-Agent: $UA" "${CK[@]}" 2>/dev/null >> "$_out" || true
@@ -113,7 +121,7 @@ katana_discover() {
       # Hard overall budget so a stuck Chromium can never hang the adapter (which
       # would otherwise burn the whole tool timeout and report a failure); on
       # timeout the static-crawl results already in $_out still stand.
-      timeout "${NANOSTRIKE_HEADLESS_BUDGET:-120}" \
+      timeout "$(_budget)" \
         katana -u "$_t" -silent -d "${NANOSTRIKE_CRAWL_DEPTH:-2}" -c "${NANOSTRIKE_HEADLESS_CONC:-2}" \
         -kf all -jc -xhr -headless -no-sandbox -system-chrome -aff -timeout 20 -fs fqdn \
         -cos 'logout|signout|logoff|/destroy' \
@@ -121,7 +129,7 @@ katana_discover() {
     fi
   fi
   # historical URLs (often expose long-lived ?id=/api routes)
-  echo "$_host" | timeout "${NANOSTRIKE_WAYBACK_BUDGET:-25}" waybackurls 2>/dev/null >> "$_out" || true
+  echo "$_host" | timeout "$(_budget)" waybackurls 2>/dev/null >> "$_out" || true
   # Enforce scope on the collected URLs too: keep only those on the in-scope
   # host. Off-scope links a page references (CDNs, third parties) are dropped —
   # discovered, never tested.
@@ -147,7 +155,9 @@ katana_discover() {
   : > "${_out}.post"
   if command -v form-params >/dev/null 2>&1; then
     PAGES=$( { echo "$_t"; grep -iE '^https?://' "$_out"; } | sed -E 's/\?.*$//' | sort -u | head -40 )
-    form-params $PAGES 2>/dev/null | while IFS= read -r ln; do
+    # Bounded: form-params fetches every page above, so cap the whole stage so a
+    # slow/large target cannot push the adapter toward the tool timeout.
+    timeout "$(_budget)" form-params $PAGES 2>/dev/null | while IFS= read -r ln; do
       case "$ln" in
         "GET "*)  printf '%s\n' "${ln#GET }" >> "$_out" ;;
         "POST "*) printf '%s\n' "${ln#POST }" >> "${_out}.post" ;;
