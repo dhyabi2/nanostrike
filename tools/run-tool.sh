@@ -334,11 +334,11 @@ case "$BIN" in
   waybackurls)  echo "$BH" | waybackurls ;;
   whatweb)      whatweb --user-agent="$UA" "$HOST" ;;
   nikto)        nikto -host "$HOST" -useragent "$UA" -maxtime 60s ;;
-  trufflehog)   if [ -d /src ]; then trufflehog filesystem /src --no-update --json 2>/dev/null; else echo "[adapter] no /src mounted — set NANOSTRIKE_SOURCE_DIR to scan a checkout."; fi ;;
-  semgrep)      if [ -d /src ]; then semgrep --config auto --quiet --json /src 2>/dev/null; else echo "[adapter] no /src mounted — set NANOSTRIKE_SOURCE_DIR to scan a checkout."; fi ;;
+  trufflehog)   if [ -d /src ]; then trufflehog filesystem /src --no-update --json 2>/dev/null; else echo "[adapter] no /src mounted — set NANOSTRIKE_SOURCE_DIR to scan a checkout."; exit 3; fi ;;
+  semgrep)      if [ -d /src ]; then semgrep --config auto --quiet --json /src 2>/dev/null; else echo "[adapter] no /src mounted — set NANOSTRIKE_SOURCE_DIR to scan a checkout."; exit 3; fi ;;
   grype)        if [ -d /src ]; then grype dir:/src -o table 2>/dev/null; else grype "$HOST" -o table 2>/dev/null; fi ;;
   curl)         curl -sS -i --max-time 20 -A "$UA" -H 'Accept: text/html,application/xhtml+xml' "${CK[@]}" "$HOST" | head -40 ;;
-  interactsh-client) echo "[adapter] OOB canary requires an interactsh listener/server; supply one via operator infra." ;;
+  interactsh-client) echo "[adapter] OOB canary requires an interactsh listener/server; supply one via operator infra."; exit 3 ;;
   jwt-tamper)   # JWT signature-bypass / forgery: alg:none, no-verify, RS256->HS256
                 # key confusion, weak HMAC secret. Needs one valid token to tamper
                 # (engagement auth via NANOSTRIKE_JWT or NANOSTRIKE_COOKIE -- the generic
@@ -349,7 +349,7 @@ case "$BIN" in
                 EP=$(sort -u "$DISC" 2>/dev/null | head -200)
                 # shellcheck disable=SC2086 — intentional word-split of URL list.
                 jwt-tamper "$URL" $EP $(openapi-paths "$URL" 2>/dev/null) ;;
-  jwt_tool)     echo "[adapter] legacy alias — use the 'jwt-tamper' adapter (generic probe)." ;;
+  jwt_tool)     echo "[adapter] legacy alias — use the 'jwt-tamper' adapter (generic probe)."; exit 3 ;;
   idor-probe)   # IDOR / BOLA (broken object-level authz): with one engagement
                 # token (NANOSTRIKE_JWT/NANOSTRIKE_COOKIE), confirm the caller's own
                 # object then prove a neighbouring id leaks another principal's.
@@ -389,9 +389,9 @@ case "$BIN" in
                 EP=$(sort -u "$DISC" 2>/dev/null | head -200)
                 # shellcheck disable=SC2086 — intentional word-split of URL list.
                 api-exposure-probe "$URL" $EP $(openapi-paths "$URL" 2>/dev/null) ;;
-  internal)     echo "[adapter] handled in-harness (no external tool)." ;;
+  internal)     echo "[adapter] handled in-harness (no external tool)."; exit 3 ;;
   hydra|ysoserial|metasploit|linpeas|chisel|sliver)
                 echo "[adapter] '$BIN' is a Tier-3 exploitation tool. Invoke explicitly with operator-supplied parameters.";
-                command -v "$BIN" >/dev/null 2>&1 && echo "present: $(command -v "$BIN")" || echo "install via PROFILE=full build." ;;
+                command -v "$BIN" >/dev/null 2>&1 && echo "present: $(command -v "$BIN")" || echo "install via PROFILE=full build."; exit 3 ;;
   *)            if command -v "$BIN" >/dev/null 2>&1; then "$BIN" "$HOST"; else echo "unknown binary: $BIN"; exit 2; fi ;;
 esac
