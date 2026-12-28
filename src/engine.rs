@@ -1137,6 +1137,32 @@ impl Engine {
         self.agent_next = Some((tool, target));
     }
 
+    /// The autonomous agent decided coverage is sufficient and no productive
+    /// action remains, concluding the engagement via its `finish` tool (which is
+    /// documented to the model as "Stop the engagement when coverage is
+    /// sufficient"). This mirrors the FSM's own GwDone -> End terminal
+    /// transition: it ends a FINISHED engagement with a verdict. It is the
+    /// agent's own conclusion, not a gate that intercepts or blocks tool
+    /// dispatch, so it is outside RULE 1's prohibition on dispatch gates; the
+    /// operator decided the agent may conclude this way. Idempotent.
+    pub fn agent_finish(&mut self, summary: &str) {
+        if self.run == RunState::Done {
+            return;
+        }
+        self.objectives_met = self
+            .findings
+            .iter()
+            .filter(|f| f.state == FindingState::Reported)
+            .count()
+            .min(self.objectives_total());
+        self.run = RunState::Done;
+        self.log(
+            2,
+            LogKind::Good,
+            format!("AI agent concluded the engagement — {summary}"),
+        );
+    }
+
     /// A rich, structured context the AI agent actually reasons over — the real
     /// attack surface it has discovered, recent tool results, current findings
     /// with their PROOF level, and open leads. This is what replaces the old
@@ -2102,6 +2128,17 @@ mod direct_execution_tests {
         let mut engine = Engine::new(Engagement::default());
         engine.run = RunState::Running;
         assert_eq!(engine.transition(Node::SelectTool), Node::ExecTool);
+    }
+
+    #[test]
+    fn agent_finish_concludes_the_run() {
+        let mut engine = Engine::new(Engagement::default());
+        engine.run = RunState::Running;
+        engine.agent_finish("coverage sufficient, no productive action remains");
+        assert!(matches!(engine.run, RunState::Done), "finish must conclude the run");
+        // Idempotent: a second finish is a no-op and does not panic.
+        engine.agent_finish("again");
+        assert!(matches!(engine.run, RunState::Done));
     }
 
     #[test]

@@ -280,11 +280,12 @@ async fn main() {
                             agent::Decision::Finish { summary } => {
                                 emit(&st.events, "agent.step",
                                     json!({ "step_type": "FINISH", "reason": summary }));
-                                st.engine.lock().unwrap().log_external(
-                                    3,
-                                    true,
-                                    format!("AI agent requested finish: {summary}"),
-                                );
+                                // The agent concluded the engagement: actually
+                                // transition the run to Done (its `finish` tool is
+                                // documented as "Stop the engagement"). Previously
+                                // this only logged, so finish was a no-op and the
+                                // scan ran until the baseline sweep completed.
+                                st.engine.lock().unwrap().agent_finish(&summary);
                                 applied = true;
                             }
                             agent::Decision::Invalid(why) => {
