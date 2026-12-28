@@ -139,7 +139,10 @@ echo "== NanoStrike arsenal :: ${ADAPTER} (${BIN}) -> ${HOST} =="
 
 case "$BIN" in
   httpx)        httpx -silent -u "$HOST" -title -status-code -tech-detect -server -H "User-Agent: $UA" "${CK[@]}" ;;
-  dnsx)         dnsx -silent -d "$BH" -a -aaaa -cname ;;
+  dnsx)         # Resolve the given host (A/AAAA/CNAME). Feed the name on stdin;
+                # `-d` without `-w` puts dnsx in subdomain-brute mode and aborts
+                # with "missing word". Reading from stdin resolves the host as-is.
+                echo "$BH" | dnsx -silent -a -aaaa -cname -resp ;;
   katana)       # Deep endpoint discovery (headless JS + form submit + XHR + JS parse).
                 DISC=/tmp/disc.txt; katana_discover "$HOST" "$DISC"
                 echo "[discovery] total endpoints: $(wc -l < "$DISC" 2>/dev/null || echo 0)"
