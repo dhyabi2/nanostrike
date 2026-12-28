@@ -543,17 +543,27 @@ async fn report_detail(Path(id): Path<u32>) -> impl IntoResponse {
 #[derive(serde::Deserialize)]
 struct LedgerQuery {
     limit: Option<usize>,
+    scan: Option<String>,
 }
 
-/// Review the RAW LLM ledger: the most recent entries (default 100, `?limit=N`,
-/// `?limit=0` for all) plus a chain-integrity summary (always re-walked).
+/// Review the RAW LLM ledger. One file per scan: by default the CURRENT scan's
+/// entries (default 100, `?limit=N`, `?limit=0` for all) plus a chain-integrity
+/// summary (always re-walked). `?scan=<file>` reviews an earlier scan instead;
+/// `scans` lists every scan file with its entry count and integrity.
 async fn ledger_handler(Query(q): Query<LedgerQuery>) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(100);
-    let entries = ledger::entries(limit);
+    // Resolve to a real scan file (rejects unknown names / path traversal, falling
+    // back to the current scan) so the reported name matches the data served.
+    let resolved = ledger::resolve_name(q.scan.as_deref());
+    let scan = Some(resolved.as_str());
+    let entries = ledger::entries(scan, limit);
     Json(json!({
         "ok": true,
+        "scan": resolved,
+        "current_scan": ledger::current_scan(),
+        "scans": ledger::scans(),
         "count": entries.len(),
-        "verified": ledger::verify(),
+        "verified": ledger::verify(scan),
         "entries": entries,
     }))
 }
@@ -689,6 +699,8 @@ async fn launch(State(st): State<St>, Json(eng): Json<Engagement>) -> impl IntoR
     // Direct execution: image/RoE/scope/approval state never intercepts dispatch.
     // The image flag remains informational; Docker/adapter failures are returned.
     let image = arsenal::image_present();
+    // Roll the RAW LLM ledger to a fresh file for this scan (new chain from genesis).
+    let scan_file = ledger::start_scan();
     {
         let mut e = st.engine.lock().unwrap();
         *e = Engine::new(eng);
@@ -707,7 +719,7 @@ async fn launch(State(st): State<St>, Json(eng): Json<Engagement>) -> impl IntoR
             st2.engine.lock().unwrap().set_recon(facts);
         }
     });
-    Json(json!({ "ok": true, "image_present": image, "mode": "direct" }))
+    Json(json!({ "ok": true, "image_present": image, "mode": "direct", "ledger_scan": scan_file }))
 }
 
 /// Extract a priority plan from model output. Tries {"plan":[...]} JSON first,
