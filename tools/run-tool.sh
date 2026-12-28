@@ -17,6 +17,24 @@ fi
 bare_host() { echo "$1" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##'; }
 BH="$(bare_host "$HOST")"
 
+# A loopback target (127.0.0.1 / localhost / ::1 / 0.0.0.0) is the CONTAINER
+# itself, not the host where the operator's dev app listens — so scanning it
+# reaches nothing and every tool returns a vacuous "ok". When the Docker-host
+# gateway (host.docker.internal) resolves, rewrite loopback to it so a local
+# dev target is actually reached. Generic: any loopback target, no app-specific
+# data. If the gateway does not resolve (e.g. plain Linux without it), the
+# target is left unchanged and the tool fails honestly rather than faking a pass.
+_loop_host="$(echo "$BH" | sed -E 's#:[0-9]+$##')"
+case "$_loop_host" in
+  127.0.0.1|localhost|::1|0.0.0.0)
+    if getent hosts host.docker.internal >/dev/null 2>&1; then
+      # Replace the loopback host token (bare or after scheme), preserving port/path.
+      HOST="$(echo "$HOST" | sed -E 's#(^|//)(127\.0\.0\.1|localhost|::1|0\.0\.0\.0)#\1host.docker.internal#')"
+      BH="$(bare_host "$HOST")"
+      echo "[adapter] loopback target rewritten to host.docker.internal (Docker host gateway) so the host app is reachable from the container" >&2
+    fi ;;
+esac
+
 # A URL form of the target. The engine passes the scope host, which may be a
 # bare host/IP (e.g. "10.0.0.5"); web adapters and the probes need a URL.
 case "$HOST" in
