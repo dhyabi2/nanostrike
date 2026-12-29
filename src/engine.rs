@@ -1391,7 +1391,8 @@ impl Engine {
         // would land on the NEW scan's engine — recording a dispatch against the
         // PREVIOUS, now out-of-scope target, inflating the new target's coverage,
         // and contaminating its attack surface with the old target's endpoints
-        // (observed live when the engagement target was switched). Discard it: it belongs to a
+        // (observed live when the engagement target was switched). Discard it:
+        // it belongs to a
         // scan that no longer exists. This is NOT a dispatch gate — it neither
         // blocks nor delays any tool; it only drops a result the engine can no
         // longer attribute. Generic: fires for any relaunch, any target. (#77)
