@@ -635,8 +635,9 @@ impl Engine {
                             2,
                             LogKind::Good,
                             format!(
-                                "Maximum coverage reached ({} combos) — converging to report",
-                                self.covered.len()
+                                "Maximum coverage reached ({} of {} catalog tools exercised) — converging to report",
+                                self.coverage_done(),
+                                self.coverage_target()
                             ),
                         );
                     }
@@ -699,11 +700,25 @@ impl Engine {
     }
 
     pub fn coverage_target(&self) -> usize {
-        self.arsenal.len().max(1) * self.eng.scope_hosts.len().max(1)
+        self.arsenal.len().max(1)
+    }
+
+    /// Tools actually exercised at least once. "Full-catalog coverage" (the
+    /// mission goal) means how much of the tool CATALOG has run — not how many
+    /// (tool, target) pairs exist. The old numerator counted the `covered`
+    /// (tool, host) set, whose host includes discovered endpoints / IPs / ports,
+    /// against a scope-host-only denominator: two different universes. That
+    /// inflated the percentage (hence the `.min(1.0)` clamp) and could satisfy
+    /// the convergence gate whenever a few tools fanned out over many discovered
+    /// sub-targets while other catalog tools never ran at all. Counting tools
+    /// with runs > 0 measures catalog coverage faithfully and cannot be inflated
+    /// by target fan-out or host-string representation.
+    pub fn coverage_done(&self) -> usize {
+        self.arsenal.iter().filter(|t| t.runs > 0).count()
     }
 
     pub fn coverage_frac(&self) -> f32 {
-        (self.covered.len() as f32 / self.coverage_target() as f32).min(1.0)
+        (self.coverage_done() as f32 / self.coverage_target() as f32).min(1.0)
     }
 
     /// Deterministic detectability increment (replaces `rng.gen_bool(0.5)`).
@@ -1051,7 +1066,7 @@ impl Engine {
             "mission": {
                 "goal": MISSION_GOAL, "objectives_met": self.objectives_met, "objectives_total": self.objectives_total(),
                 "target_owned": self.target_owned, "source_staged": self.source_staged,
-                "coverage": self.coverage_frac(), "coverage_done": self.covered.len(), "coverage_target": self.coverage_target(),
+                "coverage": self.coverage_frac(), "coverage_done": self.coverage_done(), "coverage_target": self.coverage_target(),
             },
             "metrics": {
                 "fleet_risk": self.fleet_risk(), "reported": self.reported(), "critical_highs": self.critical_highs(),
@@ -1175,9 +1190,9 @@ impl Engine {
             self.eng.scope_hosts.join(", ")
         ));
         s.push_str(&format!(
-            "Coverage {:.0}% ({}/{} tool×host combos) · confirmed {} · reported {} · discarded(unproven) {} · observations {}\n",
+            "Coverage {:.0}% ({}/{} catalog tools exercised) · confirmed {} · reported {} · discarded(unproven) {} · observations {}\n",
             self.coverage_frac() * 100.0,
-            self.covered.len(),
+            self.coverage_done(),
             self.coverage_target(),
             self.confirmed(),
             self.reported(),
@@ -1710,9 +1725,9 @@ impl Engine {
             .map(|f| format!("{} [{}] on {}", f.title, f.severity.label(), f.host))
             .collect();
         self.context_summary = format!(
-            "coverage {:.0}% ({}/{} combos) · reported {} · candidates {} · surface {} nodes/{} edges · fleet risk {:.0}%",
+            "coverage {:.0}% ({}/{} catalog tools) · reported {} · candidates {} · surface {} nodes/{} edges · fleet risk {:.0}%",
             self.coverage_frac() * 100.0,
-            self.covered.len(),
+            self.coverage_done(),
             self.coverage_target(),
             reported,
             candidates,
@@ -2224,6 +2239,46 @@ mod direct_execution_tests {
             .expect("direct dispatch must create a real job");
         assert_eq!(job.host, "unlisted-host");
         assert_eq!(engine.arsenal[job.tool_idx].tier, Tier::T3);
+    }
+
+    #[test]
+    fn coverage_counts_tools_exercised_not_target_fanout() {
+        // Regression: full-catalog coverage must measure how much of the tool
+        // CATALOG ran, not how many (tool, discovered-target) pairs exist. One
+        // tool fanning out over many discovered sub-targets must NOT inflate the
+        // percentage while other catalog tools never run.
+        let mut engine = Engine::new(Engagement::default());
+        let n = engine.arsenal.len();
+        assert!(n >= 3, "catalog should have several tools");
+
+        // Nothing run yet.
+        assert_eq!(engine.coverage_done(), 0);
+        assert_eq!(engine.coverage_target(), n);
+        assert_eq!(engine.coverage_frac(), 0.0);
+
+        // Fan ONE tool across many distinct discovered targets: the `covered`
+        // set grows large, but only one catalog tool has actually been exercised.
+        engine.arsenal[0].runs = 5;
+        for i in 0..20 {
+            engine.covered.insert((0, format!("https://h/path/{i}")));
+        }
+        assert_eq!(
+            engine.coverage_done(),
+            1,
+            "fanning one tool over 20 targets is still one catalog tool exercised"
+        );
+        assert!(
+            engine.coverage_frac() < 0.5,
+            "one of many tools must not read as near-complete coverage, got {}",
+            engine.coverage_frac()
+        );
+
+        // Exercise every tool once: coverage is full and never exceeds 1.0.
+        for t in engine.arsenal.iter_mut() {
+            t.runs = t.runs.max(1);
+        }
+        assert_eq!(engine.coverage_done(), n);
+        assert_eq!(engine.coverage_frac(), 1.0);
     }
 
     #[test]
