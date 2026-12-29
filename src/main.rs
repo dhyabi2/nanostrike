@@ -202,7 +202,7 @@ async fn main() {
                 if !has_key || st.llm_busy.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (running, busy, ctx, tools, scope_host) = {
+                let (running, busy, ctx, tools, scope_host, gen0) = {
                     let e = st.engine.lock().unwrap();
                     (
                         e.run == RunState::Running || e.run == RunState::Executing,
@@ -220,6 +220,7 @@ async fn main() {
                         e.agent_context(),
                         e.tool_names(),
                         e.eng.scope_hosts.first().cloned().unwrap_or_default(),
+                        e.gen,
                     )
                 };
                 if !running || busy || ctx.trim().is_empty() {
@@ -256,6 +257,21 @@ async fn main() {
                 })
                 .await;
                 st.llm_busy.store(false, Ordering::SeqCst);
+
+                // Generation fence (#83, sibling of #77). A relaunch (e.g. a
+                // target rotation) may have replaced the engine while this
+                // planner call was in flight. The decision below was computed
+                // from the PREVIOUS target's surface and validated against the
+                // PREVIOUS scope_host; applying set_agent_action now would make
+                // the NEW scan dispatch a tool against the old, now out-of-scope
+                // target (observed on the Vercel rotation: a prior app's
+                // endpoint dispatched under the next app's scan). Discard the
+                // stale result — the next tick recomputes from the live engine.
+                // Not a dispatch gate: it only drops a planner action the engine
+                // can no longer attribute to the current scan.
+                if st.engine.lock().unwrap().gen != gen0 {
+                    continue;
+                }
 
                 let ok = matches!(&res, Ok(Ok(cr)) if !cr.tool_calls.is_empty() || cr.content.trim().chars().count() >= 10);
                 if let Ok(Ok(cr)) = res {
