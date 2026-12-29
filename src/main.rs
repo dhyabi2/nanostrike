@@ -741,6 +741,14 @@ async fn launch(State(st): State<St>, Json(eng): Json<Engagement>) -> impl IntoR
     let image = arsenal::image_present();
     // Roll the RAW LLM ledger to a fresh file for this scan (new chain from genesis).
     let scan_file = ledger::start_scan();
+    // Reclaim the previous scan's in-flight container(s) so the new scan starts
+    // stepping immediately instead of blocking on the old tool's full budget
+    // (#85). Snapshot the ids BEFORE swapping the engine — only superseded
+    // containers can be running now — then kill exactly those ids below, so a
+    // container the new scan starts later (a fresh id) is never touched. The
+    // drained result is discarded by the generation fence, so this reclaims
+    // wall-clock only; it is cleanup of a superseded scan, not a dispatch gate.
+    let superseded_containers = arsenal::inflight_container_ids();
     {
         let mut e = st.engine.lock().unwrap();
         *e = Engine::new(eng);
@@ -748,6 +756,7 @@ async fn launch(State(st): State<St>, Json(eng): Json<Engagement>) -> impl IntoR
         e.launch();
         e.log_external(1, true, "launch: direct tool execution".into());
     }
+    tokio::spawn(arsenal::kill_container_ids(superseded_containers));
     let st2 = st.clone();
     tokio::spawn(async move {
         let (scope, src, gen) = {
@@ -849,8 +858,13 @@ async fn control(State(st): State<St>, Json(c): Json<Control>) -> impl IntoRespo
         }
         "reset" => {
             let eng = e.eng.clone();
+            // Same as launch: reclaim the superseded scan's in-flight
+            // container(s) so the reset scan is not blocked on the old tool
+            // draining. Snapshot before the swap, kill after. (#85)
+            let superseded = arsenal::inflight_container_ids();
             *e = Engine::new(eng);
             e.launch();
+            tokio::spawn(arsenal::kill_container_ids(superseded));
         }
         _ => {}
     }

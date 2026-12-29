@@ -215,6 +215,53 @@ pub fn output_shows_crash(combined: &str) -> bool {
         || combined.contains("fatal error: runtime:")
 }
 
+/// Name prefix of every arsenal container this process launches
+/// (`nanostrike-<pid>-<n>`, see `run_tool`). Scoped by pid so one process never
+/// touches another's containers.
+pub fn container_name_prefix() -> String {
+    format!("nanostrike-{}-", std::process::id())
+}
+
+/// Snapshot the ids of this process's currently-running arsenal containers.
+///
+/// Call this synchronously, just BEFORE a relaunch replaces the engine. At that
+/// instant every running arsenal container belongs to the scan about to be
+/// superseded (the new engine is not installed yet, so it cannot have launched
+/// one), so the set is exactly the superseded scan's in-flight container(s).
+/// Pair it with `kill_container_ids`.
+pub fn inflight_container_ids() -> Vec<String> {
+    match std::process::Command::new("docker")
+        .args(["ps", "-q", "--filter", &format!("name={}", container_name_prefix())])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// docker-kill the given container ids (best-effort, async).
+///
+/// Pairs with `inflight_container_ids` snapshotted before a relaunch. Killing
+/// ONLY the snapshotted ids is what makes this safe: a container the NEW scan
+/// starts afterwards gets a fresh id that is not in the set, so it is never
+/// touched. The point is purely to reclaim wall-clock — without it the single
+/// stepping driver stays blocked in `run_tool().await` on the previous scan's
+/// tool for its full budget, so the new target idles at tick 0 until it drains
+/// (observed ~4 min after a rollover). The drained result is dropped by the
+/// generation fence, so this changes no result; it is cleanup of a superseded
+/// scan, NOT a gate on the new scan's dispatch. (#85)
+pub async fn kill_container_ids(ids: Vec<String>) {
+    for id in ids {
+        let _ = tokio::process::Command::new("docker")
+            .args(["kill", &id])
+            .output()
+            .await;
+    }
+}
+
 /// Run a single arsenal tool against `host` inside a disposable container.
 /// `args` lets the caller aim the tool at a specific endpoint (validated).
 pub async fn run_tool(
@@ -484,5 +531,22 @@ mod crash_detection_tests {
         assert!(!output_shows_crash(""));
         // The word "panic" in prose (no "panic: " marker) is not a crash.
         assert!(!output_shows_crash("the scanner did not panic and finished cleanly"));
+    }
+}
+
+#[cfg(test)]
+mod container_reclaim_tests {
+    use super::container_name_prefix;
+
+    #[test]
+    fn prefix_is_pid_scoped_and_bounded() {
+        let p = container_name_prefix();
+        // Scoped to this process and ending in '-' so the docker name filter
+        // only matches this process's own `nanostrike-<pid>-<n>` containers and
+        // cannot be a substring of another pid's names (e.g. pid 123 vs 1234:
+        // "nanostrike-123-" is not a substring of "nanostrike-1234-0").
+        assert_eq!(p, format!("nanostrike-{}-", std::process::id()));
+        assert!(p.starts_with("nanostrike-"));
+        assert!(p.ends_with('-'));
     }
 }
