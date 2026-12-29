@@ -1300,15 +1300,24 @@ impl Engine {
         // blocks no dispatch and is NOT a stop gate; the agent still decides. Fully
         // generic: a reachability heuristic with no target-specific data, it fires
         // for ANY host whose HTTP layer is dead.
-        let total_done = done.len();
-        let failed_done = done.values().filter(|ok| !**ok).count();
-        if total_done >= 6
-            && failed_done * 10 >= total_done * 7
-            && surface.is_empty()
-            && self.findings.is_empty()
-        {
+        // Key directly on the honest liveness marker the adapters emit when the
+        // HTTP layer does not answer (HTTP 000) rather than on a fail-fraction or
+        // an empty-surface heuristic: a crawl can still "discover" phantom paths
+        // (e.g. /en/, /robots.txt) that THEMSELVES return 000, so a non-empty
+        // surface does not mean the target is testable. Counting distinct HTTP-000
+        // probes is the robust signal.
+        let http000 = self
+            .exec_feed
+            .iter()
+            .filter(|r| {
+                !r.ok
+                    && (r.preview.contains("HTTP 000")
+                        || r.preview.contains("did not answer at the HTTP layer"))
+            })
+            .count();
+        if http000 >= 3 && self.findings.is_empty() {
             s.push_str(&format!(
-                "\nREACHABILITY: {failed_done}/{total_done} completed probes failed (many with no HTTP response, e.g. HTTP 000) and 0 endpoints were discovered. The target's HTTP layer appears UNREACHABLE (DNS/TLS/ports may be up, but HTTP requests are being dropped — a likely WAF/IP-block). Re-running HTTP tools that cannot connect wastes effort. If no productive HTTP action remains, call `finish` and summarize honestly that the target did not answer HTTP probes — do NOT report it as clean/secure, since nothing could actually be tested.\n"
+                "\nREACHABILITY: {http000} HTTP probes got NO response (HTTP 000) and nothing has been confirmed. The target's HTTP layer appears UNREACHABLE — DNS/TLS/ports may be up, but HTTP requests are being dropped (a likely WAF/IP-block). Any endpoints listed above may themselves be unreachable. Re-running HTTP tools that cannot connect wastes effort. If no productive HTTP action remains, call `finish` and summarize honestly that the target did not answer HTTP probes — do NOT report it as clean/secure, since nothing could actually be tested.\n"
             ));
         }
         s
