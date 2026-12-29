@@ -1349,8 +1349,29 @@ impl Engine {
     /// Resume the loop after a real container job finishes, ingesting findings.
     pub fn finish_exec(&mut self, job: PendingExec, result: Result<crate::arsenal::ToolOutput, String>) {
         self.tool_execs += 1;
-        self.arsenal[job.tool_idx].runs += 1;
-        self.covered.insert((job.tool_idx, job.host.clone()));
+        // A container that never LAUNCHED has not exercised the tool against the
+        // target — it is an infra failure, not a test result, and must not count
+        // toward full-catalog coverage. Docker's own exit code 125 means "could
+        // not run the container" (daemon error, read-only FS, missing image),
+        // distinct from a container that DID run and whose tool then exited
+        // non-zero (1..=255, passed through). Without this gate a broken Docker
+        // daemon made every run fail to launch yet coverage still climbed toward
+        // 100% — a false completeness signal (same honesty family as HTTP-000).
+        // The result is still recorded in exec_feed as a visible [FAIL]; it just
+        // does not count as coverage, and the (tool,host) stays selectable so a
+        // transient infra fault can be retried. (#71)
+        let launch_failed = match &result {
+            Ok(o) => o.exit_code == Some(125),
+            Err(e) => {
+                e.contains("Error response from daemon")
+                    || e.contains("Cannot connect to the Docker daemon")
+                    || e.contains("docker spawn failed")
+            }
+        };
+        if !launch_failed {
+            self.arsenal[job.tool_idx].runs += 1;
+            self.covered.insert((job.tool_idx, job.host.clone()));
+        }
 
         let (ok, text, ev_path, ev_sha) = match result {
             Ok(o) => (o.success, o.text(), o.full_path, o.sha256),
@@ -2239,6 +2260,62 @@ mod direct_execution_tests {
             .expect("direct dispatch must create a real job");
         assert_eq!(job.host, "unlisted-host");
         assert_eq!(engine.arsenal[job.tool_idx].tier, Tier::T3);
+    }
+
+    #[test]
+    fn container_launch_failure_does_not_count_as_coverage() {
+        // #71: a docker-daemon launch failure (exit 125) means the container
+        // never ran — it must NOT count toward runs/coverage, or a broken Docker
+        // daemon would inflate full-catalog coverage toward 100% while nothing
+        // actually executed. A container that DID run but whose tool exited
+        // non-zero still counts as exercised.
+        let mk_out = |exit: Option<i32>, success: bool| crate::arsenal::ToolOutput {
+            stdout: String::new(),
+            stderr: "docker: Error response from daemon: ... read-only file system".into(),
+            exit_code: exit,
+            success,
+            duration_ms: 1,
+            full_path: String::new(),
+            sha256: String::new(),
+            truncated: false,
+        };
+        let job = |e: &Engine| PendingExec {
+            tool_idx: 0,
+            tool_name: e.arsenal[0].name,
+            binary: e.arsenal[0].binary,
+            category: e.arsenal[0].category,
+            host: "https://h/".into(),
+            operator: "OP",
+        };
+
+        // Launch failure (exit 125): not exercised.
+        let mut e = Engine::new(Engagement::default());
+        let j = job(&e);
+        e.finish_exec(j, Ok(mk_out(Some(125), false)));
+        assert_eq!(e.coverage_done(), 0, "exit 125 must not count as a tool exercised");
+        assert_eq!(e.arsenal[0].runs, 0);
+        assert!(e.covered.is_empty(), "launch failure must stay selectable (not covered)");
+        assert_eq!(e.exec_feed.len(), 1, "but it is still recorded as a visible [FAIL]");
+        assert!(!e.exec_feed[0].ok);
+
+        // docker-spawn Err: also not exercised.
+        let mut e2 = Engine::new(Engagement::default());
+        let j2 = job(&e2);
+        e2.finish_exec(j2, Err("docker spawn failed: no such host (is Docker running?)".into()));
+        assert_eq!(e2.coverage_done(), 0);
+
+        // Container ran, tool exited non-zero (exit 1): IS exercised.
+        let mut e3 = Engine::new(Engagement::default());
+        let j3 = job(&e3);
+        e3.finish_exec(j3, Ok(mk_out(Some(1), false)));
+        assert_eq!(e3.coverage_done(), 1, "a container that ran and failed is still exercised");
+        assert_eq!(e3.arsenal[0].runs, 1);
+
+        // Container ran successfully: exercised.
+        let mut e4 = Engine::new(Engagement::default());
+        let j4 = job(&e4);
+        e4.finish_exec(j4, Ok(mk_out(Some(0), true)));
+        assert_eq!(e4.coverage_done(), 1);
     }
 
     #[test]
