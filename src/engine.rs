@@ -1289,6 +1289,28 @@ impl Engine {
                 s.push('\n');
             }
         }
+        // Terminal-condition signal: when a large fraction of the COMPLETED probes
+        // failed, no endpoints were discovered, and nothing has been found, the
+        // target's HTTP layer is almost certainly unreachable (dropped/reset HTTP
+        // while DNS/TLS/ports may still be up — a WAF/IP-block). Without this the
+        // agent never recognises "no productive action remains" and keeps
+        // re-proposing HTTP tools that cannot connect, burning LLM calls and never
+        // calling `finish` (observed: 0 finish-calls across many scans of a
+        // 000-blocked host). This is advisory context the agent reasons over — it
+        // blocks no dispatch and is NOT a stop gate; the agent still decides. Fully
+        // generic: a reachability heuristic with no target-specific data, it fires
+        // for ANY host whose HTTP layer is dead.
+        let total_done = done.len();
+        let failed_done = done.values().filter(|ok| !**ok).count();
+        if total_done >= 6
+            && failed_done * 10 >= total_done * 7
+            && surface.is_empty()
+            && self.findings.is_empty()
+        {
+            s.push_str(&format!(
+                "\nREACHABILITY: {failed_done}/{total_done} completed probes failed (many with no HTTP response, e.g. HTTP 000) and 0 endpoints were discovered. The target's HTTP layer appears UNREACHABLE (DNS/TLS/ports may be up, but HTTP requests are being dropped — a likely WAF/IP-block). Re-running HTTP tools that cannot connect wastes effort. If no productive HTTP action remains, call `finish` and summarize honestly that the target did not answer HTTP probes — do NOT report it as clean/secure, since nothing could actually be tested.\n"
+            ));
+        }
         s
     }
 
@@ -2139,6 +2161,40 @@ mod direct_execution_tests {
         // Idempotent: a second finish is a no-op and does not panic.
         engine.agent_finish("again");
         assert!(matches!(engine.run, RunState::Done));
+    }
+
+    #[test]
+    fn unreachable_target_gets_a_finish_nudge_in_context() {
+        let mut engine = Engine::new(Engagement::default());
+        engine.run = RunState::Running;
+        // Simulate a host that drops HTTP: many completed probes failed, nothing
+        // discovered, nothing found. The context must surface a REACHABILITY note
+        // nudging `finish` (generic — no target-specific data).
+        for (i, t) in ["http-probe", "robots-sitemap", "header-audit", "cors-audit",
+                       "xss-reflect", "idor-bola", "csrf-audit"].iter().enumerate() {
+            engine.exec_feed.push(ExecRecord {
+                tool: t,
+                host: format!("h{i}"),
+                ok: false,
+                bytes: 0,
+                preview: "[liveness] target did not answer at the HTTP layer (HTTP 000)".into(),
+                tick: i as u32,
+            });
+        }
+        let ctx = engine.agent_context();
+        assert!(ctx.contains("REACHABILITY"), "unreachable target must get the finish nudge");
+        assert!(ctx.contains("call `finish`"), "nudge must point at finish");
+
+        // Control: a single successful probe that discovered no surface but DID
+        // answer must NOT trigger the unreachable nudge (threshold not met).
+        let mut ok_engine = Engine::new(Engagement::default());
+        ok_engine.run = RunState::Running;
+        ok_engine.exec_feed.push(ExecRecord {
+            tool: "http-probe", host: "h".into(), ok: true, bytes: 100,
+            preview: "HTTP/2 200".into(), tick: 0,
+        });
+        assert!(!ok_engine.agent_context().contains("REACHABILITY"),
+            "a reachable host must not get the unreachable nudge");
     }
 
     #[test]
