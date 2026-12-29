@@ -734,13 +734,15 @@ async fn launch(State(st): State<St>, Json(eng): Json<Engagement>) -> impl IntoR
     }
     let st2 = st.clone();
     tokio::spawn(async move {
-        let (scope, src) = {
+        let (scope, src, gen) = {
             let e = st2.engine.lock().unwrap();
-            (e.eng.scope_hosts.clone(), e.source_dir())
+            (e.eng.scope_hosts.clone(), e.source_dir(), e.gen)
         };
         if let Ok(facts) = tokio::task::spawn_blocking(move || recon::run_recon(&scope, src)).await
         {
-            st2.engine.lock().unwrap().set_recon(facts);
+            // Apply only if this scan is still live; a relaunch (target switch)
+            // supersedes this recon and its facts describe the old target. (#77)
+            st2.engine.lock().unwrap().set_recon(gen, facts);
         }
     });
     Json(json!({ "ok": true, "image_present": image, "mode": "direct", "ledger_scan": scan_file }))

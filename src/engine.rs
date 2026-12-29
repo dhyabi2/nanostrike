@@ -17,6 +17,17 @@ use crate::model::*;
 use crate::{cvss, evidence, novelty, recon, refute};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-global monotonic scan generation. Every `Engine::new` (one per
+/// `POST /api/launch`) takes a fresh, unique value. Asynchronous work that was
+/// started under one scan — an in-flight Docker tool job, or the launch-time
+/// recon task — carries the generation it was born under, so that when the
+/// engine has since been replaced by a relaunch (e.g. a target switch) its
+/// stale result can be discarded instead of being applied to the new scan.
+/// This fences async work ACROSS a relaunch; it never gates or delays a tool
+/// dispatch within a scan.
+static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Hardcoded mission goal: the autonomous loop always pursues MAXIMUM coverage
 /// of the attack surface with the complete tool catalog — it does not stop at a
@@ -41,6 +52,10 @@ pub struct PendingExec {
     pub category: &'static str,
     pub host: String,
     pub operator: &'static str,
+    /// Scan generation this job was created under. `finish_exec` discards the
+    /// result if it no longer matches the engine's generation (a relaunch
+    /// happened while the container was running off-lock).
+    pub gen: u64,
 }
 
 pub struct Engine {
@@ -48,6 +63,10 @@ pub struct Engine {
     pub run: RunState,
     pub node: Node,
     pub tick: u32,
+    /// Unique scan generation (see `SCAN_GEN`). Stamped onto every `PendingExec`
+    /// and captured by the recon task so stale async results from a superseded
+    /// scan are discarded rather than applied to this one.
+    pub gen: u64,
 
     // Mission control
     pub phase_idx: usize,
@@ -137,6 +156,7 @@ impl Engine {
             run: RunState::Idle,
             node: Node::Entry,
             tick: 0,
+            gen: SCAN_GEN.fetch_add(1, Ordering::Relaxed) + 1,
             phase_idx: 0,
             objectives_met: 0,
             target_owned: false,
@@ -397,6 +417,7 @@ impl Engine {
                         category: t.category,
                         host: self.pending_scope_host.clone(),
                         operator: self.operators[self.active_op].codename,
+                        gen: self.gen,
                     });
                     self.run = RunState::Executing;
                     self.log(
@@ -1102,7 +1123,23 @@ impl Engine {
 // Real execution + intelligence (live mode)
 // ----------------------------------------------------------------------------
 impl Engine {
-    pub fn set_recon(&mut self, facts: recon::ReconFacts) {
+    /// Ingest recon facts gathered off-lock. `gen` is the scan generation the
+    /// recon task was spawned under; if the engine has since been relaunched
+    /// (new target), the facts describe the PREVIOUS target and are discarded so
+    /// they cannot seed the new scan's attack surface with the old host's
+    /// endpoints. Same fence as `finish_exec`. (#77)
+    pub fn set_recon(&mut self, gen: u64, facts: recon::ReconFacts) {
+        if gen != self.gen {
+            self.log(
+                4,
+                LogKind::Info,
+                format!(
+                    "Discarded stale recon from superseded scan (gen {} != {})",
+                    gen, self.gen
+                ),
+            );
+            return;
+        }
         let n = facts.probes.len();
         self.recon = facts;
         self.log(
@@ -1348,6 +1385,27 @@ impl Engine {
 
     /// Resume the loop after a real container job finishes, ingesting findings.
     pub fn finish_exec(&mut self, job: PendingExec, result: Result<crate::arsenal::ToolOutput, String>) {
+        // Scan-generation fence. A tool container runs off-lock for minutes
+        // (src/main.rs); a relaunch (e.g. an operator switching the target) can
+        // replace the engine while it runs. Without this guard the stale result
+        // would land on the NEW scan's engine — recording a dispatch against the
+        // PREVIOUS, now out-of-scope target, inflating the new target's coverage,
+        // and contaminating its attack surface with the old target's endpoints
+        // (observed live when the engagement target was switched). Discard it: it belongs to a
+        // scan that no longer exists. This is NOT a dispatch gate — it neither
+        // blocks nor delays any tool; it only drops a result the engine can no
+        // longer attribute. Generic: fires for any relaunch, any target. (#77)
+        if job.gen != self.gen {
+            self.log(
+                2,
+                LogKind::Info,
+                format!(
+                    "Discarded stale tool result from superseded scan (gen {} != {}): {} @ {}",
+                    job.gen, self.gen, job.tool_name, job.host
+                ),
+            );
+            return;
+        }
         self.tool_execs += 1;
         // A container that never LAUNCHED has not exercised the tool against the
         // target — it is an infra failure, not a test result, and must not count
@@ -1709,6 +1767,7 @@ impl Engine {
             category,
             host: host.to_string(),
             operator: op,
+            gen: self.gen,
         };
         self.arsenal[idx].runs += 1;
         self.covered.insert((idx, host.to_string()));
@@ -2286,6 +2345,7 @@ mod direct_execution_tests {
             category: e.arsenal[0].category,
             host: "https://h/".into(),
             operator: "OP",
+            gen: e.gen,
         };
 
         // Launch failure (exit 125): not exercised.
@@ -2316,6 +2376,65 @@ mod direct_execution_tests {
         let j4 = job(&e4);
         e4.finish_exec(j4, Ok(mk_out(Some(0), true)));
         assert_eq!(e4.coverage_done(), 1);
+    }
+
+    #[test]
+    fn relaunch_discards_in_flight_result_from_previous_scan() {
+        // Regression (#77): a tool container runs off-lock for minutes; a
+        // relaunch (operator switches the target) replaces the engine while it
+        // runs. The in-flight result must NOT land on the new scan — doing so
+        // recorded an out-of-scope dispatch against the PREVIOUS target and
+        // inflated the new target's coverage/surface. The scan-generation fence
+        // discards it.
+        let mk_out = |exit: Option<i32>, success: bool| crate::arsenal::ToolOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: exit,
+            success,
+            duration_ms: 1,
+            full_path: String::new(),
+            sha256: String::new(),
+            truncated: false,
+        };
+        let old = Engine::new(Engagement::default());
+        // Job born under the OLD scan, aimed at the old target's endpoint.
+        let mut stale = PendingExec {
+            tool_idx: 0,
+            tool_name: old.arsenal[0].name,
+            binary: old.arsenal[0].binary,
+            category: old.arsenal[0].category,
+            host: "https://old-target.example/wp-json/wp/v2/pages/38818".into(),
+            operator: "OP",
+            gen: old.gen,
+        };
+        // Operator relaunches onto a new target: a fresh engine, new generation.
+        let mut fresh = Engine::new(Engagement::default());
+        assert_ne!(stale.gen, fresh.gen, "each scan must get a distinct generation");
+
+        // The old container finishes and its result arrives at the NEW engine.
+        fresh.finish_exec(stale.clone(), Ok(mk_out(Some(0), true)));
+        assert_eq!(
+            fresh.coverage_done(),
+            0,
+            "a previous scan's result must not count toward the new scan's coverage"
+        );
+        assert_eq!(fresh.arsenal[0].runs, 0, "runs must not increment for a stale job");
+        assert!(fresh.covered.is_empty(), "covered must stay empty");
+        assert!(
+            fresh.exec_feed.is_empty(),
+            "the out-of-scope dispatch must not be recorded in the new scan's feed"
+        );
+
+        // A job genuinely born under the new scan is still ingested normally.
+        stale.gen = fresh.gen;
+        stale.host = "https://new-target.example/".into();
+        fresh.finish_exec(stale, Ok(mk_out(Some(0), true)));
+        assert_eq!(fresh.coverage_done(), 1, "the current scan's own result is ingested");
+
+        // Stale recon is discarded; current-generation recon is applied.
+        let g = fresh.gen;
+        fresh.set_recon(g.wrapping_sub(1), recon::ReconFacts::default());
+        assert_eq!(fresh.recon.attack_surface, 0, "stale recon must not seed the surface");
     }
 
     #[test]
