@@ -203,6 +203,18 @@ impl ToolArgs {
     }
 }
 
+/// True when a tool's own output carries a hard-crash signature — a language or
+/// runtime abort that means the check did not complete and must not be scored as
+/// a clean pass, even if the adapter masked the crash exit code (`|| true`).
+/// Generic: these are Go/Python/native crash markers, not target-specific. (#80)
+pub fn output_shows_crash(combined: &str) -> bool {
+    combined.contains("panic: ")
+        || (combined.contains("goroutine ") && combined.contains("[running]:"))
+        || combined.contains("Traceback (most recent call last)")
+        || combined.contains("Segmentation fault")
+        || combined.contains("fatal error: runtime:")
+}
+
 /// Run a single arsenal tool against `host` inside a disposable container.
 /// `args` lets the caller aim the tool at a specific endpoint (validated).
 pub async fn run_tool(
@@ -363,7 +375,18 @@ pub async fn run_tool(
         }
     };
 
-    let success = out.status.success();
+    // A tool that CRASHED did not complete its check, so it must never be
+    // reported as a clean pass — even when the adapter masked the crash exit
+    // code. The adapters run sub-tools under `_bt() { timeout .. "$@" || true; }`
+    // (run-tool.sh) so that one failed invocation in a sweep loop does not abort
+    // the whole adapter; the side effect is that a panicking/segfaulting tool
+    // lets the adapter still exit 0, which `status.success()` would read as a
+    // success. Detect hard-crash signatures in the tool's own output and force
+    // failure. Generic and target-agnostic: these are language/runtime crash
+    // markers, not anything about a specific target. The output is still kept
+    // and surfaced as a visible [FAIL] (same honesty family as the HTTP-000 and
+    // container-launch-failure signals). (#80)
+    let success = out.status.success() && !output_shows_crash(&combined);
     // Infra failure only (no output at all on a non-zero exit) is an Err; a
     // scanner that exits non-zero but produced output is a normal result.
     if !success && combined.trim().is_empty() {
@@ -435,4 +458,31 @@ fn strip_ansi(s: &str) -> String {
 fn net_mode() -> String {
     // host networking is often needed to reach internal/localhost targets.
     std::env::var("NANOSTRIKE_ARSENAL_NET").unwrap_or_else(|_| "bridge".into())
+}
+
+#[cfg(test)]
+mod crash_detection_tests {
+    use super::output_shows_crash;
+
+    #[test]
+    fn crash_signatures_are_detected() {
+        // The exact dalfox/chromedp panic observed live (#80).
+        let go_panic = "[stderr] | panic: close of closed channel | goroutine 823 [running]: | github.com/chromedp/chromedp.(*ExecAllocator).Allocate.func2()";
+        assert!(output_shows_crash(go_panic), "Go panic must be flagged as a crash");
+        assert!(output_shows_crash("Traceback (most recent call last):\n  File \"x.py\""));
+        assert!(output_shows_crash("Segmentation fault (core dumped)"));
+        assert!(output_shows_crash("fatal error: runtime: out of memory"));
+    }
+
+    #[test]
+    fn normal_output_is_not_a_crash() {
+        // A tool that exits non-zero with a real finding or an honest no-result
+        // must NOT be mistaken for a crash.
+        assert!(!output_shows_crash("[200] [Some Site]\n[found] reflected param id"));
+        assert!(!output_shows_crash("[filter-bypass] 8 candidate director(ies): [...]"));
+        assert!(!output_shows_crash("no vulnerabilities confirmed"));
+        assert!(!output_shows_crash(""));
+        // The word "panic" in prose (no "panic: " marker) is not a crash.
+        assert!(!output_shows_crash("the scanner did not panic and finished cleanly"));
+    }
 }
