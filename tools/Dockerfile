@@ -148,6 +148,9 @@ RUN chmod +x /usr/local/bin/form-params /usr/local/bin/lfi-probe \
       /usr/local/bin/idor-probe /usr/local/bin/filter-bypass \
       /usr/local/bin/graphql-probe /usr/local/bin/openapi-paths \
       /usr/local/bin/api-exposure-probe
+# Generic parameter-name wordlist for param-miner (fuzzes query-param NAMES, not
+# paths). Stock common HTTP parameter names only — no target-specific data.
+COPY param-names.txt /usr/local/share/param-names.txt
 COPY run-tool.sh /usr/local/bin/run-tool
 RUN chmod +x /usr/local/bin/run-tool
 

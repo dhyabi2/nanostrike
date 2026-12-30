@@ -228,15 +228,36 @@ case "$BIN" in
                   -H "User-Agent: $UA" \
                   -duc -ni -timeout 8 -c 50 -rl 100 ;;
   ffuf)         WL=/usr/share/seclists/Discovery/Web-Content/common.txt; [ -f "$WL" ] || WL=/usr/local/share/wordlist.txt
-                # -ac auto-calibration: ffuf first requests known-nonexistent
-                # paths, learns the server's blanket "denied/not-found" fingerprint
-                # (status+size+words), and filters any match that looks like it.
-                # Without it a server that returns an identical 403 (or 404) error
-                # page for every blocked path — e.g. LiteSpeed/WordPress answering
-                # 403 for .env, .git/*, dotfiles — makes EVERY such path a false
-                # "hit" (-mc includes 401,403 so a genuinely-distinct protected
-                # resource is still reported). Generic; no target-specific data.
-                ffuf -u "${HOST%/}/FUZZ" -w "$WL" -H "User-Agent: $UA" -mc 200,204,301,302,401,403 -ac -rate 50 -s ;;
+                case "$ADAPTER" in
+                  param-miner)
+                    # GENUINE parameter mining: fuzz query-parameter NAMES (not
+                    # paths) against the chosen endpoint and report any name the
+                    # app actually consumes. -ac auto-calibration learns the
+                    # baseline response for an ignored/unknown parameter, so only
+                    # a name that changes status/size/words (reflected, triggers
+                    # an error, alters output) stands out as a real hit. Generic:
+                    # a stock common-parameter-name wordlist, no target data.
+                    # (Previously param-miner ran the same path-fuzz as
+                    # dir-bruteforce and mined no parameters at all — issue #92.)
+                    PWL=/usr/local/share/param-names.txt; [ -f "$PWL" ] || PWL="$WL"
+                    case "$HOST" in
+                      *\?*) PURL="${HOST}&FUZZ=nanoprobe" ;;
+                      *)    PURL="${HOST%/}?FUZZ=nanoprobe" ;;
+                    esac
+                    ffuf -u "$PURL" -w "$PWL" -H "User-Agent: $UA" -mc all -ac -rate 50 -s ;;
+                  *)
+                    # dir-bruteforce (and any other ffuf-backed adapter): path /
+                    # content discovery. -ac auto-calibration: ffuf first requests
+                    # known-nonexistent paths, learns the server's blanket
+                    # "denied/not-found" fingerprint (status+size+words), and
+                    # filters any match that looks like it. Without it a server
+                    # that returns an identical 403 (or 404) error page for every
+                    # blocked path — e.g. LiteSpeed/WordPress answering 403 for
+                    # .env, .git/*, dotfiles — makes EVERY such path a false "hit"
+                    # (-mc includes 401,403 so a genuinely-distinct protected
+                    # resource is still reported). Generic; no target-specific data.
+                    ffuf -u "${HOST%/}/FUZZ" -w "$WL" -H "User-Agent: $UA" -mc 200,204,301,302,401,403 -ac -rate 50 -s ;;
+                esac ;;
   sqlmap)       # Discover and test parameters/forms rather than only the bare URL,
                 # spoof a browser UA (the default sqlmap UA is WAF-blocked), and use
                 # a higher-but-still-safe level/risk so cookie/header and OR/time-based
