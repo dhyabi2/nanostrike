@@ -38,7 +38,12 @@ _SSL.verify_mode = ssl.CERT_NONE
 # Field names that must never be exposed to an anonymous caller. Narrow on purpose.
 SECRET_KEYS = {
     "password", "passwd", "pwd", "pass", "passwordhash", "password_hash", "pwhash",
-    "hash", "secret", "token", "auth_token", "access_token", "refresh_token",
+    # NOTE: bare "hash" is intentionally NOT here — it is overwhelmingly a
+    # non-secret integrity value (content hash, git SHA, ETag, verifiable-ledger
+    # block hash) that this probe must not flag, per the "never meant to be
+    # public" / "deliberately narrow" contract above. Password hashes are still
+    # caught by the password_hash/passwordhash/pwhash entries on the line above.
+    "secret", "token", "auth_token", "access_token", "refresh_token",
     "apikey", "api_key", "apitoken", "api_token", "privatekey", "private_key",
     "secretkey", "secret_key", "ssn", "socialsecurity", "creditcard", "credit_card",
     "cardnumber", "card_number", "cvv", "cvc", "pin", "totp", "totpsecret",
