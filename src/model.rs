@@ -385,6 +385,7 @@ pub fn default_arsenal() -> Vec<Tool> {
         ("header-audit", "Config", T1, false, "nuclei"),
         ("cookie-audit", "Config", T1, false, "nuclei"),
         ("csrf-audit", "Config", T1, false, "csrf-audit"),
+        ("exposed-vcs-secrets", "Config", T1, false, "exposed-dotfiles-probe"),
         ("secret-grep", "Whitebox", T1, false, "trufflehog"),
         ("dep-audit", "Whitebox", T1, false, "grype"),
         ("taint-trace", "Whitebox", T1, false, "semgrep"),

@@ -542,6 +542,13 @@ case "$BIN" in
                 OAP="$(timeout "$(abudget)" openapi-paths "$URL" 2>/dev/null || true)"
                 # shellcheck disable=SC2086 — intentional word-split of URL list.
                 timeout "$(abudget)" api-exposure-probe "$URL" $EP $OAP || true ;;
+  exposed-dotfiles-probe) # Exposed VCS metadata (.git/.svn/.hg) & secrets files
+                # (.env/.htpasswd/.DS_Store). Fixed, universal path list relative
+                # to the site root; each hit is CONTENT-validated against the
+                # artifact's own signature (so an SPA catch-all serving index.html
+                # for /.env yields nothing). No discovery needed — the paths are
+                # root-relative and the same for every target.
+                timeout "$(abudget)" exposed-dotfiles-probe "$URL" || true ;;
   internal)     echo "[adapter] handled in-harness (no external tool)."; exit 3 ;;
   hydra|ysoserial|metasploit|linpeas|chisel|sliver)
                 # These tools cannot be run meaningfully against a bare target:

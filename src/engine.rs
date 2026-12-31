@@ -46,6 +46,13 @@ pub enum RunState {
 /// A real container execution the loop has dispatched and is awaiting.
 #[derive(Clone)]
 pub struct PendingExec {
+    /// Unique id within the engine, so the driver can match a completion back to
+    /// its in-flight slot when several run concurrently (bounded by max_inflight).
+    pub id: u64,
+    /// Whether the driver has already picked this job up and spawned its
+    /// container. `take_jobs()` hands out only unstarted jobs and flips this true,
+    /// so a job is never launched twice.
+    pub started: bool,
     pub tool_idx: usize,
     pub tool_name: &'static str,
     pub binary: &'static str,
@@ -111,7 +118,17 @@ pub struct Engine {
     pub tool_execs: u32,
 
     // Real execution + intelligence
-    pub pending_exec: Option<PendingExec>,
+    /// In-flight container executions, bounded by `max_inflight`. At the default
+    /// cap of 1 this holds at most one job and the loop is exactly serial (today's
+    /// behavior); with a larger cap the engine dispatches several independent
+    /// adapters at once so a slow tool no longer blocks the whole catalog.
+    pub pending_execs: Vec<PendingExec>,
+    /// Max concurrent in-flight executions. Generic throughput knob (independent
+    /// read-mostly probes are network-bound); operator-tunable via
+    /// NANOSTRIKE_MAX_INFLIGHT, default 1 = serial. Never target-specific.
+    pub max_inflight: usize,
+    /// Monotonic id source for PendingExec.
+    pub next_exec_id: u64,
     pub pause_after_exec: bool,
     pub context_summary: String,
     pub leads: Vec<String>,
@@ -182,7 +199,13 @@ impl Engine {
             verify_green: None,
             log: vec![],
             tool_execs: 0,
-            pending_exec: None,
+            pending_execs: Vec::new(),
+            max_inflight: std::env::var("NANOSTRIKE_MAX_INFLIGHT")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or(1),
+            next_exec_id: 0,
             pause_after_exec: false,
             context_summary: String::new(),
             leads: vec![],
@@ -405,12 +428,23 @@ impl Engine {
                 Node::ExecTool
             }
             Node::ExecTool => {
+                // Already tested, or already IN FLIGHT on another concurrent slot:
+                // don't dispatch the same (tool,host) twice. The in-flight check
+                // matters only when max_inflight > 1 (several jobs run before any
+                // completes); at cap 1 it is always empty, so behavior is unchanged.
                 let combo_done = self
                     .covered
-                    .contains(&(self.selected_tool, self.pending_scope_host.clone()));
+                    .contains(&(self.selected_tool, self.pending_scope_host.clone()))
+                    || self.pending_execs.iter().any(|p| {
+                        p.tool_idx == self.selected_tool && p.host == self.pending_scope_host
+                    });
                 if !combo_done {
                     let t = &self.arsenal[self.selected_tool];
-                    self.pending_exec = Some(PendingExec {
+                    let id = self.next_exec_id;
+                    self.next_exec_id += 1;
+                    self.pending_execs.push(PendingExec {
+                        id,
+                        started: false,
                         tool_idx: self.selected_tool,
                         tool_name: t.name,
                         binary: t.binary,
@@ -419,7 +453,6 @@ impl Engine {
                         operator: self.operators[self.active_op].codename,
                         gen: self.gen,
                     });
-                    self.run = RunState::Executing;
                     self.log(
                         5,
                         LogKind::Info,
@@ -428,7 +461,17 @@ impl Engine {
                             t.name, self.pending_scope_host
                         ),
                     );
-                    Node::ExecTool // stay parked until finish_exec()
+                    // Park only when the in-flight set is FULL. At cap 1 this fires
+                    // immediately after the single dispatch (exactly today's serial
+                    // behavior: run=Executing, stay at ExecTool until finish_exec).
+                    // With a larger cap, the FSM keeps stepping to dispatch more and
+                    // to drain confirmation while containers run off-lock.
+                    if self.pending_execs.len() >= self.max_inflight {
+                        self.run = RunState::Executing;
+                        Node::ExecTool // parked: in-flight set is full
+                    } else {
+                        Node::Sanitize // room for more — advance and dispatch again
+                    }
                 } else {
                     self.log(
                         5,
@@ -1239,7 +1282,7 @@ impl Engine {
         // What is running RIGHT NOW. A long tool is not yet in the done-list
         // (that lists only COMPLETED work), so without this the agent re-proposes
         // the in-flight (tool,target) before it finishes. Tell it explicitly.
-        if let Some(p) = &self.pending_exec {
+        for p in &self.pending_execs {
             s.push_str(&format!(
                 "IN FLIGHT right now (do NOT propose this — it is already running): {} on {}\n",
                 p.tool_name, p.host
@@ -1375,12 +1418,18 @@ impl Engine {
         s
     }
 
-    pub fn exec_job(&self) -> Option<PendingExec> {
-        if self.run == RunState::Executing {
-            self.pending_exec.clone()
-        } else {
-            None
+    /// Hand the driver every in-flight job it has not yet started, marking each
+    /// started so it is never launched twice. Returns at most one job at the
+    /// default cap of 1 (serial), up to `max_inflight` when concurrency is on.
+    pub fn take_jobs(&mut self) -> Vec<PendingExec> {
+        let mut out = Vec::new();
+        for p in self.pending_execs.iter_mut() {
+            if !p.started {
+                p.started = true;
+                out.push(p.clone());
+            }
         }
+        out
     }
 
     /// Resume the loop after a real container job finishes, ingesting findings.
@@ -1555,7 +1604,10 @@ impl Engine {
             );
         }
 
-        self.pending_exec = None;
+        // Free this job's in-flight slot. Removing it leaves the set below the cap,
+        // so there is always room to dispatch again — resume stepping. (At cap 1
+        // this empties the set, exactly as the old `pending_exec = None`.)
+        self.pending_execs.retain(|p| p.id != job.id);
         self.node = Node::Sanitize;
         // Honor a pause requested while the container was in flight.
         self.run = if self.pause_after_exec {
@@ -1762,6 +1814,8 @@ impl Engine {
         };
         let op = self.operators[self.active_op].codename;
         let job = PendingExec {
+            id: self.next_exec_id,
+            started: true,
             tool_idx: idx,
             tool_name: name,
             binary,
@@ -1770,6 +1824,7 @@ impl Engine {
             operator: op,
             gen: self.gen,
         };
+        self.next_exec_id += 1;
         self.arsenal[idx].runs += 1;
         self.covered.insert((idx, host.to_string()));
         if evidence_path.trim().is_empty() {
@@ -2135,13 +2190,15 @@ pub fn parse_tool_output(
         // forgery, weak token, valid credential), so treat it as a strong signal.
         "lfi-probe" | "upload-probe" | "csrf-audit" | "session-audit" | "brute-probe"
         | "domxss-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" | "idor-probe"
-        | "filter-bypass" | "graphql-probe" | "api-exposure-probe" => {
+        | "filter-bypass" | "graphql-probe" | "api-exposure-probe" | "exposed-dotfiles-probe" => {
             let base_sev = match binary {
                 "upload-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" => {
                     Severity::Critical
                 }
                 "lfi-probe" | "brute-probe" | "domxss-probe" | "idor-probe" | "filter-bypass"
-                | "graphql-probe" | "api-exposure-probe" => Severity::High,
+                | "graphql-probe" | "api-exposure-probe" | "exposed-dotfiles-probe" => {
+                    Severity::High
+                }
                 _ => Severity::Medium,
             };
             for line in output.lines() {
@@ -2316,10 +2373,66 @@ mod direct_execution_tests {
         assert_eq!(engine.transition(Node::ExecTool), Node::ExecTool);
         assert!(matches!(engine.run, RunState::Executing));
         let job = engine
-            .pending_exec
+            .pending_execs
+            .first()
+            .cloned()
             .expect("direct dispatch must create a real job");
         assert_eq!(job.host, "unlisted-host");
         assert_eq!(engine.arsenal[job.tool_idx].tier, Tier::T3);
+    }
+
+    #[test]
+    fn bounded_concurrency_dispatches_up_to_cap_then_parks() {
+        // #105: with max_inflight > 1 the FSM dispatches several independent
+        // adapters before parking, so one slow tool no longer stalls the catalog.
+        // The default (cap 1) is covered by the other tests, which all still pass
+        // — this only exercises the N>1 path.
+        let mk_out = |success: bool| crate::arsenal::ToolOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            success,
+            duration_ms: 1,
+            full_path: "x".into(), // non-empty: skip legacy evidence write in test
+            sha256: String::new(),
+            truncated: false,
+        };
+        let mut e = Engine::new(Engagement::default());
+        e.max_inflight = 2;
+        e.run = RunState::Running;
+
+        // First dispatch: a slot is free, so the FSM advances to dispatch more.
+        e.selected_tool = 0;
+        e.pending_scope_host = "hostA".into();
+        assert_eq!(e.transition(Node::ExecTool), Node::Sanitize);
+        assert_eq!(e.pending_execs.len(), 1);
+        assert!(matches!(e.run, RunState::Running), "room left ⇒ keep stepping");
+
+        // Second dispatch fills the cap, so now it parks.
+        e.selected_tool = 1;
+        e.pending_scope_host = "hostB".into();
+        assert_eq!(e.transition(Node::ExecTool), Node::ExecTool);
+        assert_eq!(e.pending_execs.len(), 2);
+        assert!(matches!(e.run, RunState::Executing), "cap full ⇒ park");
+
+        // The driver claims both jobs exactly once.
+        let jobs = e.take_jobs();
+        assert_eq!(jobs.len(), 2, "both in-flight jobs handed out");
+        assert!(e.take_jobs().is_empty(), "already started ⇒ not handed out twice");
+        assert_ne!(jobs[0].id, jobs[1].id, "each job has a distinct id");
+
+        // Finishing one frees its slot and resumes stepping; the other stays.
+        e.finish_exec(jobs[0].clone(), Ok(mk_out(true)));
+        assert_eq!(e.pending_execs.len(), 1, "completed job removed by id");
+        assert_eq!(e.pending_execs[0].id, jobs[1].id, "the right job remains");
+        assert!(matches!(e.run, RunState::Running), "slot freed ⇒ resume dispatch");
+        assert_eq!(e.coverage_done(), 1, "one tool exercised so far");
+
+        // Re-dispatching an already-in-flight (tool,host) is skipped, not doubled.
+        e.selected_tool = jobs[1].tool_idx;
+        e.pending_scope_host = jobs[1].host.clone();
+        assert_eq!(e.transition(Node::ExecTool), Node::Sanitize);
+        assert_eq!(e.pending_execs.len(), 1, "in-flight combo not dispatched twice");
     }
 
     #[test]
@@ -2340,6 +2453,8 @@ mod direct_execution_tests {
             truncated: false,
         };
         let job = |e: &Engine| PendingExec {
+            id: 0,
+            started: true,
             tool_idx: 0,
             tool_name: e.arsenal[0].name,
             binary: e.arsenal[0].binary,
@@ -2400,6 +2515,8 @@ mod direct_execution_tests {
         let old = Engine::new(Engagement::default());
         // Job born under the OLD scan, aimed at the old target's endpoint.
         let mut stale = PendingExec {
+            id: 0,
+            started: true,
             tool_idx: 0,
             tool_name: old.arsenal[0].name,
             binary: old.arsenal[0].binary,

@@ -135,31 +135,63 @@ async fn main() {
             // Per-task memory for diffing live state into granular SSE events.
             let mut last_states: HashMap<u32, String> = HashMap::new();
             let mut last_node = String::new();
+            // Bounded set of in-flight container executions. At the engine's
+            // default cap of 1 this holds a single job and the loop is exactly
+            // serial (today's behavior); a larger NANOSTRIKE_MAX_INFLIGHT runs
+            // several independent adapters at once so one slow tool no longer
+            // blocks the whole catalog. All engine state stays serialized by its
+            // mutex; only the off-lock container runs overlap.
+            let mut inflight: tokio::task::JoinSet<(
+                engine::PendingExec,
+                Result<arsenal::ToolOutput, String>,
+            )> = tokio::task::JoinSet::new();
             loop {
-                // 1) If the loop is parked on a real container job, run it off-lock.
-                let job = { st.engine.lock().unwrap().exec_job() };
-                if let Some(j) = job {
+                // 1) Launch any jobs the engine has queued but not yet started.
+                //    The engine never queues more than max_inflight at once.
+                let jobs = { st.engine.lock().unwrap().take_jobs() };
+                for j in jobs {
                     let tick = { st.engine.lock().unwrap().tick };
                     emit(&st.events, "tool.started",
                         json!({ "tool": j.tool_name, "host": j.host, "tick": tick }));
                     // The autonomous sweep targets the bare scope host; the AI
                     // agent (when a key is configured) aims tools at specific
                     // endpoints through the /api/exec path with ToolArgs.
-                    let out =
-                        arsenal::run_tool(j.binary, j.tool_name, &j.host, &arsenal::ToolArgs::default())
-                            .await;
-                    let (ok, bytes) = match &out {
-                        Ok(o) => (o.success, o.stdout.len() + o.stderr.len()),
-                        Err(_) => (false, 0),
-                    };
-                    let (tool, host) = (j.tool_name, j.host.clone());
-                    st.engine.lock().unwrap().finish_exec(j, out);
-                    emit(&st.events, "tool.finished",
-                        json!({ "tool": tool, "host": host, "ok": ok, "bytes": bytes }));
-                    emit_finding_events(&st, &mut last_states);
-                    continue; // resume stepping immediately
+                    let jb = j.clone();
+                    inflight.spawn(async move {
+                        let out = arsenal::run_tool(
+                            jb.binary, jb.tool_name, &jb.host, &arsenal::ToolArgs::default(),
+                        )
+                        .await;
+                        (jb, out)
+                    });
                 }
-                // 2) Otherwise step the harness at the configured cadence.
+
+                // 2) Drain finished jobs without blocking, so we can keep
+                //    dispatching/confirming while other containers still run.
+                let mut progressed = false;
+                while let Some(res) = inflight.try_join_next() {
+                    if let Ok((j, out)) = res {
+                        let (ok, bytes) = match &out {
+                            Ok(o) => (o.success, o.stdout.len() + o.stderr.len()),
+                            Err(_) => (false, 0),
+                        };
+                        let (tool, host) = (j.tool_name, j.host.clone());
+                        st.engine.lock().unwrap().finish_exec(j, out);
+                        emit(&st.events, "tool.finished",
+                            json!({ "tool": tool, "host": host, "ok": ok, "bytes": bytes }));
+                        emit_finding_events(&st, &mut last_states);
+                        progressed = true;
+                    }
+                    // A JoinError (task panic) just drops the slot; the (tool,host)
+                    // stays uncovered and selectable, so it can be retried.
+                }
+                if progressed {
+                    continue; // a slot freed — loop to dispatch/confirm at once
+                }
+
+                // 3) Step the harness at the configured cadence, or — when parked
+                //    (in-flight set full / paused) — await the next completion
+                //    instead of busy-polling (matches the old serial await).
                 let (running, speed) = {
                     let e = st.engine.lock().unwrap();
                     (e.run == RunState::Running, *st.speed.lock().unwrap())
@@ -178,6 +210,18 @@ async fn main() {
                     emit_finding_events(&st, &mut last_states);
                     let ms = (1000.0 / speed.max(0.5)).clamp(20.0, 2000.0) as u64;
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                } else if !inflight.is_empty() {
+                    if let Some(Ok((j, out))) = inflight.join_next().await {
+                        let (ok, bytes) = match &out {
+                            Ok(o) => (o.success, o.stdout.len() + o.stderr.len()),
+                            Err(_) => (false, 0),
+                        };
+                        let (tool, host) = (j.tool_name, j.host.clone());
+                        st.engine.lock().unwrap().finish_exec(j, out);
+                        emit(&st.events, "tool.finished",
+                            json!({ "tool": tool, "host": host, "ok": ok, "bytes": bytes }));
+                        emit_finding_events(&st, &mut last_states);
+                    }
                 } else {
                     // Even when idle, pick up findings produced by a manual
                     // /api/exec run so the stream stays live.
