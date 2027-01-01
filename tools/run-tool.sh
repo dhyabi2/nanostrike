@@ -549,6 +549,14 @@ case "$BIN" in
                 # for /.env yields nothing). No discovery needed — the paths are
                 # root-relative and the same for every target.
                 timeout "$(abudget)" exposed-dotfiles-probe "$URL" || true ;;
+  exposed-js-credential-probe) # Live client-asset credential exposure. Fetches the
+                # target's HTML + same-origin JS bundles and flags ONLY secret-only
+                # credential formats (sk_live, private-key blocks, GitHub/Slack/npm
+                # tokens, service-role JWTs, ...), EXCLUDING public-by-design keys
+                # (Stripe pk_, Firebase apiKey/AIza, anon JWTs). Closes the gap where
+                # the source-scanning secret tools can't run black-box (no /src).
+                # Generic: credential formats + HTML/JS discovery, no target data.
+                timeout "$(abudget)" exposed-js-credential-probe "$URL" || true ;;
   internal)     echo "[adapter] handled in-harness (no external tool)."; exit 3 ;;
   hydra|ysoserial|metasploit|linpeas|chisel|sliver)
                 # These tools cannot be run meaningfully against a bare target:

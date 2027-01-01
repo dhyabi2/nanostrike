@@ -2190,13 +2190,15 @@ pub fn parse_tool_output(
         // forgery, weak token, valid credential), so treat it as a strong signal.
         "lfi-probe" | "upload-probe" | "csrf-audit" | "session-audit" | "brute-probe"
         | "domxss-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" | "idor-probe"
-        | "filter-bypass" | "graphql-probe" | "api-exposure-probe" | "exposed-dotfiles-probe" => {
+        | "filter-bypass" | "graphql-probe" | "api-exposure-probe" | "exposed-dotfiles-probe"
+        | "exposed-js-credential-probe" => {
             let base_sev = match binary {
                 "upload-probe" | "api-inject-probe" | "nosqli-probe" | "jwt-tamper" => {
                     Severity::Critical
                 }
                 "lfi-probe" | "brute-probe" | "domxss-probe" | "idor-probe" | "filter-bypass"
-                | "graphql-probe" | "api-exposure-probe" | "exposed-dotfiles-probe" => {
+                | "graphql-probe" | "api-exposure-probe" | "exposed-dotfiles-probe"
+                | "exposed-js-credential-probe" => {
                     Severity::High
                 }
                 _ => Severity::Medium,
@@ -2287,6 +2289,8 @@ pub fn has_parser(binary: &str) -> bool {
             | "filter-bypass"
             | "graphql-probe"
             | "api-exposure-probe"
+            | "exposed-dotfiles-probe"
+            | "exposed-js-credential-probe"
     )
 }
 

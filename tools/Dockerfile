@@ -141,6 +141,7 @@ COPY graphql-probe.py /usr/local/bin/graphql-probe
 COPY openapi-paths.py /usr/local/bin/openapi-paths
 COPY api-exposure-probe.py /usr/local/bin/api-exposure-probe
 COPY exposed-dotfiles-probe.py /usr/local/bin/exposed-dotfiles-probe
+COPY exposed-js-credential-probe.py /usr/local/bin/exposed-js-credential-probe
 RUN chmod +x /usr/local/bin/form-params /usr/local/bin/lfi-probe \
       /usr/local/bin/csrf-audit /usr/local/bin/session-audit \
       /usr/local/bin/upload-probe /usr/local/bin/brute-probe \
@@ -148,7 +149,8 @@ RUN chmod +x /usr/local/bin/form-params /usr/local/bin/lfi-probe \
       /usr/local/bin/nosqli-probe /usr/local/bin/jwt-tamper \
       /usr/local/bin/idor-probe /usr/local/bin/filter-bypass \
       /usr/local/bin/graphql-probe /usr/local/bin/openapi-paths \
-      /usr/local/bin/api-exposure-probe /usr/local/bin/exposed-dotfiles-probe
+      /usr/local/bin/api-exposure-probe /usr/local/bin/exposed-dotfiles-probe \
+      /usr/local/bin/exposed-js-credential-probe
 # Generic parameter-name wordlist for param-miner (fuzzes query-param NAMES, not
 # paths). Stock common HTTP parameter names only — no target-specific data.
 COPY param-names.txt /usr/local/share/param-names.txt

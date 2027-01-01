@@ -211,6 +211,21 @@ mod tests {
     }
 
     #[test]
+    fn disclosed_public_asset_credential_confirms() {
+        // A secret-format credential served in a public JS bundle is a real,
+        // reproducible exposure: the "disclosed" differential confirms it, and the
+        // label deliberately avoids the word "secret" so it is not shunted to the
+        // live-verification branch (disclosure, not liveness, is what is proven).
+        let v = review(&f(
+            "Config",
+            "exposed-js-credential: Stripe sk_live key disclosed in a publicly-served asset at https://t/app.js — sk_liv…aaaa",
+            "[PROVEN] Stripe sk_live key disclosed in a publicly-served asset at https://t/app.js — sk_liv…aaaa",
+            true,
+        ));
+        assert!(v.reproduced && v.confirmed, "{}", v.reason);
+    }
+
+    #[test]
     fn soft_404_refuted() {
         let v = review(&f(
             "Injection",
