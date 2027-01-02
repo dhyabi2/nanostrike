@@ -1189,7 +1189,12 @@ function viewLedger(){
     const cur=DATA.current_scan;
     scanSel.innerHTML='';
     (DATA.scans||[]).slice().reverse().forEach(s=>{
-      const label=`${s.scan.replace(/^scan-/,'').replace(/\.jsonl$/,'')} · ${s.entries} · ${s.verified?'✓':'✗'}${s.scan===cur?' · live':''}`;
+      // Catalog is cheap metadata (size); entry count + chain verification for
+      // the SELECTED scan are shown in the panel below (DATA.entries/verified).
+      // Fall back to the old per-scan fields if a server still sends them.
+      const meta = (s.entries!=null) ? `${s.entries} · ${s.verified?'✓':'✗'}`
+                 : (s.bytes!=null ? `${Math.max(1,Math.round(s.bytes/1024))} KB` : '');
+      const label=`${s.scan.replace(/^scan-/,'').replace(/\.jsonl$/,'')}${meta?' · '+meta:''}${s.scan===cur?' · live':''}`;
       const o=el('option',{value:s.scan},label);
       if(s.scan===LE.scan) o.selected=true;
       scanSel.appendChild(o);

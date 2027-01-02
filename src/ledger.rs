@@ -339,14 +339,20 @@ pub fn scans() -> Vec<Value> {
     scan_files_sorted()
         .into_iter()
         .map(|name| {
-            let txt = std::fs::read_to_string(path_for(&name)).unwrap_or_default();
-            let count = txt.lines().filter(|l| !l.trim().is_empty()).count();
-            let v = verify_text(&txt);
+            // Cheap catalog: filesystem metadata only — NO content read, NO
+            // per-file verify. Reading and re-SHA-verifying every historical file
+            // here (as this once did) makes every /api/ledger request
+            // O(total bytes of all history): pathological once a long engagement,
+            // or a multi-instance fan-out, accumulates hundreds of scan files
+            // (observed: 959 files / 137 MB -> 12-25 s per request, timeouts).
+            // The entry count and chain verification for the single scan the
+            // caller is actually viewing are computed on demand in the handler
+            // (entries()/verify() over one file), which is what the UI shows.
+            let bytes = std::fs::metadata(path_for(&name)).map(|m| m.len()).unwrap_or(0);
             json!({
                 "scan": name,
                 "current": name == cur,
-                "entries": count,
-                "verified": v["ok"],
+                "bytes": bytes,
             })
         })
         .collect()
