@@ -1500,8 +1500,20 @@ impl Engine {
             .collect();
         let chosen: Vec<&str> = if substantive.is_empty() {
             text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).take(1).collect()
+        } else if substantive.len() <= 12 {
+            substantive
         } else {
-            substantive.into_iter().take(12).collect()
+            // Head for context + TAIL for the outcome. A tool's meaningful result
+            // (findings, [PROVEN] lines, errors, the [liveness] INCONCLUSIVE
+            // marker, summary counts) is at the END of its output, while banners
+            // and legal disclaimers are at the start. A head-only preview showed
+            // e.g. sqlmap's ASCII banner instead of "connection exception / HTTP
+            // 000 / did not answer", which hid honest cannot-run outcomes from
+            // both the live feed and the HTTP-000 reachability heuristic below.
+            // Generic for every tool; no target specifics.
+            let mut v: Vec<&str> = substantive[..3].to_vec();
+            v.extend_from_slice(&substantive[substantive.len() - 9..]);
+            v
         };
         let preview: String = chosen.join(" | ").chars().take(1000).collect();
         self.exec_feed.push(ExecRecord {
