@@ -54,14 +54,24 @@ fn cell() -> &'static Mutex<State> {
 }
 
 /// Build a scan-file name from a UTC instant and a disambiguating counter.
-/// e.g. `scan-20261228T123456Z-3.jsonl`. Only [A-Za-z0-9-] so it is a safe
+/// e.g. `scan-20261228T123456Z-4321-3.jsonl`. Only [A-Za-z0-9-] so it is a safe
 /// basename (no path separators, no traversal).
+///
+/// The counter `n` is process-local, which disambiguates same-second launches
+/// within ONE engine, but NOT across concurrent engines that share `history/`
+/// (a multi-instance deployment): two processes at the same UTC second whose
+/// local counters happen to coincide would otherwise pick the identical name and
+/// fork a single hash-chained ledger file. The process id makes the basename
+/// globally unique, so one scan is always exactly one file regardless of how
+/// many engines write to the same directory. Generic robustness: no target data,
+/// justified for any deployment.
 fn scan_filename(epoch: u64, n: u64) -> String {
     let compact: String = audit::iso_utc(epoch)
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    format!("scan-{compact}-{n}.jsonl")
+    let pid = std::process::id();
+    format!("scan-{compact}-{pid}-{n}.jsonl")
 }
 
 fn path_for(name: &str) -> String {
