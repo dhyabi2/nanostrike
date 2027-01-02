@@ -310,8 +310,24 @@ case "$BIN" in
                     GN=$(grep -cE '\?[^=]+=' "$DISC" 2>/dev/null || echo 0)
                     echo "[discovery] $GN GET param URL(s) for XSS"
                     # Reflected + DOM: dalfox with DOM analysis on every GET param URL.
+                    # dalfox drives headless Chrome via chromedp, whose allocator
+                    # can panic ("close of closed channel") when Chrome dies/fails
+                    # to launch under memory pressure. That is a transient upstream
+                    # race, so retry a crashed DOM run once before giving up —
+                    # recovers the XSS check instead of silently losing it, without
+                    # dropping the DOM pass. Generic (any target, any headless race).
+                    dalfox_dom() {
+                      local u="$1" out
+                      out=$(timeout "$(abudget)" dalfox url "$u" --silence --deep-domxss --mining-dom --user-agent "$UA" "${DCK[@]}" 2>&1 || true)
+                      case "$out" in
+                        *"close of closed channel"*|*"panic:"*|*"chrome failed to start"*|*"context deadline exceeded"*)
+                          echo "[xss] dalfox headless-Chrome crashed on a URL — retrying once"
+                          out=$(timeout "$(abudget)" dalfox url "$u" --silence --deep-domxss --mining-dom --user-agent "$UA" "${DCK[@]}" 2>&1 || true) ;;
+                      esac
+                      printf '%s\n' "$out"
+                    }
                     grep -E '\?[^=]+=' "$DISC" | sort -u | head -60 | while IFS= read -r u; do
-                      _bt dalfox url "$u" --silence --deep-domxss --mining-dom --user-agent "$UA" "${DCK[@]}"
+                      dalfox_dom "$u"
                     done
                     # Reflected on POST forms.
                     if [ -s "${DISC}.post" ]; then
